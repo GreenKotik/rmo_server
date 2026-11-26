@@ -54,6 +54,7 @@ private:
     void updateUiFromModel();
     bool syncUiToModel();   // вернёт false, если ввод кривой (например, не-число)
     bool ensureSaved();
+    void adjustParamsColumnWidths();
 
     // Модель
     DriverConfigModel m_model;

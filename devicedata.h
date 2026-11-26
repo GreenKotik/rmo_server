@@ -138,8 +138,8 @@ struct TemperaturaData : public IDeviceData {
     // ✅ 4 датчика (согласно настройкам документа)
     double temperatures[4] = {qQNaN(), qQNaN(), qQNaN(), qQNaN()};
     int alarms[4] = {0, 0, 0, 0};  // Статус каждого датчика (1 = OK, иначе — неисправность)
-
     DeviceErrors errors;
+    QString protocol;
 
     TemperaturaData(int deviceId) : m_deviceId(deviceId) {}
 
@@ -154,6 +154,7 @@ struct TemperaturaData : public IDeviceData {
     QJsonObject toJson() const override {
         QJsonObject obj;
         obj["deviceId"] = m_deviceId;
+        obj["protocol"] = protocol;
 
         QJsonArray tempArray;
         QJsonArray alarmArray;
@@ -374,6 +375,7 @@ struct ModulatorData : public IDeviceData {
     double monitorFan5Speed = 0.0;             // OID: MonitorFan5Speed
 
     DeviceErrors errors;
+    QString protocol;
 
     ModulatorData(int deviceId) : m_deviceId(deviceId) {}
 
@@ -388,6 +390,7 @@ struct ModulatorData : public IDeviceData {
     QJsonObject toJson() const override {
         QJsonObject obj;
         obj["deviceId"] = m_deviceId;
+        obj["protocol"] = protocol;
 
         // Общие
         obj["serianumber"] = serianumber;
@@ -550,7 +553,8 @@ struct TransmitterData {
 
     // 2. ДАННЫЕ ДАТЧИКОВ ТЕМПЕРАТУРЫ (StructDataTemperatura)
     double temperatures[4] = {0.0};
-    DeviceErrors errorsTemperatura;         // датчик температуры
+    DeviceErrors errorsTemperatura;
+    QString ProtokolTemper = "";
 
     // 3. ДАННЫЕ ДЕГИДРАТОРА (StructDataDegidrator)
     double dPressure = 0.0;
@@ -639,6 +643,7 @@ struct TransmitterData {
         obj["ProtokolPer2"] = ProtokolPer2;
         obj["ProtokolPer3"] = ProtokolPer3;
         obj["ProtokolPerSW"] = ProtokolPerSW;
+        obj["ProtokolTemper"] = ProtokolTemper;
 
         // --- 2. ДОПОЛНИТЕЛЬНЫЕ ПОЛЯ (Готовы для добавления в БД через миграцию) ---
         // Если вы захотите сохранять эти данные, просто добавьте соответствующие

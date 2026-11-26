@@ -35,6 +35,10 @@ private:
     QString m_ip;
     int m_port;
     QString m_community;
+    // ✅ SNMPv3 (USM)
+    bool    m_useV3 = false;
+    SnmpV3User m_v3User;
+    bool    m_v3Discovered = false;   // discovery выполнен успешно
 
     // ✅ Настройки датчиков (из файла документа)
     QJsonObject m_settings;
@@ -58,6 +62,8 @@ private:
 
     // ✅ Вспомогательный метод: применить настройки датчиков к TemperaturaData
     void applySettingsAndCheckLimits(std::shared_ptr<TemperaturaData> &data);
+    // boreas3driver.h
+    bool snmpGet(const QString &oid, QVariant &result, int timeoutMs);
 };
 
 #endif // BOREAS3DRIVER_H

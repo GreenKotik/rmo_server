@@ -9,8 +9,9 @@
 #include <QString>
 #include <QJsonObject>
 #include "qcustomplot.h"
-#include "measurementsmodel.h"   // ✅ ПОЛНЫЙ ЗАГОЛОВОК (вместо forward)
-#include "progressdialog.h"      // ✅ НОВЫЙ ДИАЛОГ ПРОГРЕССА
+#include "measurementsmodel.h"
+#include "progressdialog.h"
+#include "reportworker.h"
 
 class DataTableProxy;
 class JournalProxy;
@@ -160,6 +161,22 @@ private:
     QVector<QPair<double, double>> m_columnRanges;
     // ✅ Подсветка сегодняшней даты в попапах обоих QDateEdit
     void updateCalendarHighlights();
+
+    QString generateReportHtml(bool isPdf) const;
+    QSize   reportGraphSize() const;
+    bool exportToHtml(const QString &filePath) const;
+    bool exportToPdf(const QString &filePath) const;
+    QStringList decodeErrorsString(const QString &errorsAll) const;
+    QList<int> getErrorCodes(const QString &errorsAll) const;
+    void startExport();
+    void onExportProgress(int percent, const QString &phase);
+    void onExportFinished(bool success, const QString &filePath, const QString &errorMessage);
+    // ✅ Экспорт в отдельном потоке
+    QThread *m_exportThread = nullptr;
+    ReportWorker *m_exportWorker = nullptr;
+    ProgressDialog *m_exportProgressDialog = nullptr;
+    bool m_exportActive = false;
+
 };
 
 #endif // DATAVIEWDIALOG_H

@@ -499,7 +499,7 @@ void BaseDocWidget::loadAndValidateEquipmentConnections()
         m_equipmentConnections[i].deviceId = connObj.value("deviceId").toInt(ID_UNKNOWN);  // ✅ НОВОЕ
         m_equipmentConnections[i].useStream = connObj.value("useStream").toBool(false);
         m_equipmentConnections[i].slowPool = connObj.value("slowPool").toBool(false);  // ✅ НОВОЕ
-        m_equipmentConnections[i].connectionInterface = connObj.value("connectionInterface").toString("TCP/IP");
+        m_equipmentConnections[i].connectionInterface = connObj.value("interface").toString("TCP/IP");
         m_equipmentConnections[i].ipAddress = connObj.value("ipAddress").toString();
         m_equipmentConnections[i].port = connObj.value("port").toInt(502);
         m_equipmentConnections[i].snmpV1Enabled = connObj.value("snmpV1Enabled").toBool(false);
@@ -677,7 +677,7 @@ void BaseDocWidget::contextMenuEvent(QContextMenuEvent *event)
     }
 }
 
-// ✅ НОВЫЙ МЕТОД: Запуск опроса оборудования
+// Запуск опроса оборудования
 void BaseDocWidget::startPolling()
 {
     if (!m_pollScheduler) {
@@ -700,7 +700,9 @@ void BaseDocWidget::stopPolling()
     }
 }
 
-// ✅ НОВЫЙ МЕТОД: Перезагрузка настроек опроса из файла
+// ============================================================================
+// ✅ ПЕРЕЗАГРУЗКА НАСТРОЕК ОПРОСА ИЗ ФАЙЛА
+// ============================================================================
 void BaseDocWidget::reloadPollingSettings()
 {
     if (!m_pollScheduler) {
@@ -716,27 +718,21 @@ void BaseDocWidget::reloadPollingSettings()
         qWarning() << "[BaseDocWidget] Не удалось открыть файл для перечитывания настроек";
         return;
     }
-
     QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
     m_fullDocument = doc.object();
     file.close();
 
     // ========================================================================
-    // ✅ 2. НОВОЕ: Обновляем deviceSettings в m_equipmentConnections
-    //    (чтобы драйверы получили актуальные настройки после пересоздания)
+    // 2. Обновляем deviceSettings в m_equipmentConnections
     // ========================================================================
     QJsonArray tempSensors = m_fullDocument.value("temperature_sensors").toArray();
-
     for (int i = 0; i < m_equipmentConnections.size(); ++i) {
         EquipmentConnection &conn = m_equipmentConnections[i];
-
         if (conn.deviceId == ID_TEMP_SNS_BOREAS_3 ||
             conn.deviceId == ID_TEMP_SNS_TE_MONITOR_V6) {
-
             QJsonObject settings;
             settings["sensors"] = tempSensors;
             conn.deviceSettings = settings;
-
             qDebug() << "[BaseDocWidget] reloadPollingSettings: deviceSettings обновлены для"
                      << conn.name << "(датчиков:" << tempSensors.size() << ")";
         }
@@ -747,7 +743,6 @@ void BaseDocWidget::reloadPollingSettings()
     // ========================================================================
     QJsonObject settings = m_fullDocument.value("settings").toObject();
     int newInterval = settings.value("polling_interval").toInt(1000);
-
     if (newInterval < 100) {
         qWarning() << "[BaseDocWidget] Интервал опроса слишком маленький ("
                    << newInterval << "мс), установлено 100 мс";
@@ -755,36 +750,111 @@ void BaseDocWidget::reloadPollingSettings()
     }
 
     // ========================================================================
-    // 4. Останавливаем старый опрос
+    // 4. Останавливаем старый опрос (СИНХРОННО — ждём завершения потоков)
     // ========================================================================
     m_pollScheduler->stop();
 
     // ========================================================================
-    // 5. Применяем новый интервал
+    // ✅ 5. НОВОЕ: ВСЕГДА сбрасываем состояние виджета ПЕРЕД инициализацией
+    //    Это очищает кэшированные данные, ошибки, индикаторы и панель аварий
+    // ========================================================================
+    qDebug() << "[BaseDocWidget] Полный сброс состояния виджета перед инициализацией";
+    resetWidgetState();
+
+    // ========================================================================
+    // 6. Применяем новый интервал
     // ========================================================================
     m_pollScheduler->setPollingInterval(newInterval);
 
     // ========================================================================
-    // 6. Пересоздаём цепочки (драйверы получат обновлённые deviceSettings)
+    // 7. Пересоздаём цепочки (драйверы получат обновлённые deviceSettings)
     // ========================================================================
     m_pollScheduler->initializeChains();
 
     // ========================================================================
-    // 7. Запускаем опрос заново
+    // ✅ 8. НОВОЕ: Проверяем, есть ли активные цепочки
     // ========================================================================
-    m_pollScheduler->start();
+    const bool hasActiveChains = m_pollScheduler->hasActiveChains();
 
-    // ========================================================================
-    // 8. Обновляем состояние заголовка (на случай изменения флага "в работе")
-    // ========================================================================
+    if (hasActiveChains) {
+        // ✅ Есть цепочки — запускаем опрос
+        m_pollScheduler->start();
+        qDebug() << "[BaseDocWidget] Опрос перезапущен с новыми настройками";
+
+        // ✅ НОВОЕ: Обновляем состояние заголовка (на случай изменения флага "в работе")
+        updateAlarmState();
+    } else {
+        // ✅ НЕТ цепочек — опрос не запускаем
+        qDebug() << "[BaseDocWidget] Нет активных цепочек — опрос не запущен";
+
+        // ✅ НОВОЕ: Принудительно очищаем панель аварий
+        //    (resetWidgetState() уже эмитил alarmsUpdated, но на всякий случай)
+        emit alarmsUpdated(m_filePath, QList<int>(), QList<int>(), QDateTime());
+
+        // ✅ НОВОЕ: Устанавливаем заголовок в синий (дежурный режим)
+        setEquipmentState(0);
+    }
     updateAlarmState();
 
     qDebug() << "[BaseDocWidget] Настройки опроса перезагружены. Новый интервал:"
              << newInterval << "мс";
 
-    // ✅ НОВОЕ: Вызываем хук для наследников
-    // (перечитать кэшированные настройки, обновить UI и т.п.)
+    // ========================================================================
+    // 9. Обновляем UI наследника (очистит поля, если нет данных)
+    // ========================================================================
+    updateUIFromBuffer();
+
+    // ✅ Вызываем хук для наследников
     onSettingsReloaded();
+}
+
+// ============================================================================
+// ✅ СБРОС СОСТОЯНИЯ ВИДЖЕТА ПРИ ОТСУТСТВИИ ПОДКЛЮЧЁННОГО ОБОРУДОВАНИЯ
+//
+// Вызывается из reloadPollingSettings() перед инициализацией новых цепочек.
+// Очищает все кэшированные данные, сбрасывает индикатор и уведомляет
+// панель аварий об отсутствии кодов.
+// ============================================================================
+void BaseDocWidget::resetWidgetState()
+{
+    // 1. Очищаем кэшированные данные устройств
+    {
+        QWriteLocker locker(&m_dataLock);
+        m_lastDeviceData.clear();
+        m_deviceErrors.clear();
+    }
+
+    // 2. Очищаем подтверждённые аварии
+    m_acknowledgedAlarms.clear();
+
+    // 3. Сбрасываем кэш отправленных аварий — чтобы следующий finalizePollCycle()
+    //    гарантированно эмитил alarmsUpdated (с пустым списком)
+    m_lastSentAlarmCodes.clear();
+    m_lastSentAlarmStatuses.clear();
+    m_alarmsCacheInitialized = false;
+
+    // 4. Сбрасываем счётчики записи в БД
+    m_msSinceLastDbWrite = 0;
+    m_msSinceAlarmWindowStart = 0;
+
+    // 5. Сбрасываем флаг первого опроса — чтобы при появлении нового устройства
+    //    индикатор снова включился
+//    m_firstPollReceived = false;
+
+    // 6. Сбрасываем индикатор заголовка в серый (нет данных)
+    if (m_titleIndicator) {
+        m_titleIndicator->setState(LedIndicator::State::Gray);
+    }
+
+    // 7. Уведомляем панель аварий об отсутствии кодов (очищает панель)
+//    emit alarmsUpdated(m_filePath, QList<int>(), QList<int>(), QDateTime());
+    emit alarmsUpdated(m_filePath, QList<int>(), QList<int>(), lastCycleTime());
+
+    // 8. Убираем документ из очереди звукового плеера
+    AlarmSoundPlayer::instance().unregisterDoc(
+        QFileInfo(m_filePath).completeBaseName());
+
+    qDebug() << "[BaseDocWidget] Состояние виджета сброшено (нет активных цепочек)";
 }
 
 // ✅ НОВЫЙ МЕТОД: Отправка команды управления устройству

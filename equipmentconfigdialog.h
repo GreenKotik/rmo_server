@@ -368,6 +368,14 @@ private:
         // ✅ Загружаем параметры соединения из m_connections
         if (rowIndex < m_connections.size()) {
             const EquipmentConnection &savedConn = m_connections[rowIndex];
+
+
+            qDebug() << "[EquipmentConfig] rowIndex =" << rowIndex
+                     << "savedConn.connectionInterface =" << savedConn.connectionInterface
+                     << "savedConn.deviceId =" << savedConn.deviceId
+                     << "savedConn.equipmentType =" << savedConn.equipmentType;
+
+
             conn.connectionInterface = savedConn.connectionInterface;
             conn.ipAddress = savedConn.ipAddress;
             conn.port = savedConn.port;
@@ -530,6 +538,10 @@ void onSave()
 
     // ✅ Обновляем массив подключений в виджете
     doc->setEquipmentConnections(updatedConnections);
+
+    // ПЕРЕЗАПУСКАЕМ ОПРОС С НОВЫМИ ПАРАМЕТРАМИ
+    // Этот метод сам перечитает файл, пересоздаст драйверы через PollScheduler и запустит опрос.
+    doc->reloadPollingSettings();
 
     // ✅ Сохраняем в файл
     QFile file(m_documentFilePath);

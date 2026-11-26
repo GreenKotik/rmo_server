@@ -345,6 +345,7 @@ void DriverConfigEditorDialog::refreshParamsTable()
         m_paramsTable->setItem(i, 11, t);
     }
     m_loading = false;
+    adjustParamsColumnWidths();
 }
 
 void DriverConfigEditorDialog::refreshRulesTable()
@@ -383,19 +384,20 @@ bool DriverConfigEditorDialog::syncUiToModel()
             return it ? it->text() : QString();
         };
         p.key    = getText(0);
-        p.oid    = getText(1);
-        p.type   = DriverConfigModel::typeFromString(getText(2));
-        p.target = getText(3);
+        p.label  = getText(1);                       // ← добавить
+        p.oid    = getText(2);
+        p.type   = DriverConfigModel::typeFromString(getText(3));
+        p.target = getText(4);
         bool ok = true;
-        p.scale  = getText(4).toDouble(&ok);
+        p.scale  = getText(5).toDouble(&ok);
         if (!ok) p.scale = 1.0;
-        auto *w = m_paramsTable->item(i, 5);
+        auto *w = m_paramsTable->item(i, 6);
         p.writable = (w && w->checkState() == Qt::Checked);
-        p.commandCode = getText(6).toInt();
-        p.min = getText(7).toDouble();
-        p.max = getText(8).toDouble();
-        p.snmpType = getText(9).toInt();
-        auto *t = m_paramsTable->item(i, 10);
+        p.commandCode = getText(7).toInt();
+        p.min = getText(8).toDouble();
+        p.max = getText(9).toDouble();
+        p.snmpType = getText(10).toInt();
+        auto *t = m_paramsTable->item(i, 11);
         p.oidTodo = (t && t->checkState() == Qt::Checked);
         m_model.params.append(p);
     }
@@ -464,6 +466,8 @@ void DriverConfigEditorDialog::onAddParam()
     t->setCheckState(Qt::Checked);   // новый параметр — заглушка, помечаем oidTodo
     m_paramsTable->setItem(row, 10, t);
     m_dirty = true;
+    adjustParamsColumnWidths();   // ← добавить
+    m_paramsTable->scrollToBottom();
 }
 
 void DriverConfigEditorDialog::onRemoveParam()
@@ -472,6 +476,7 @@ void DriverConfigEditorDialog::onRemoveParam()
     if (row < 0) return;
     m_paramsTable->removeRow(row);
     m_dirty = true;
+    adjustParamsColumnWidths();   // ← добавить
 }
 
 // ============================================================================
@@ -619,4 +624,21 @@ void DriverConfigEditorDialog::onReload()
         if (btn != QMessageBox::Yes) return;
     }
     loadCurrentFile(m_model.filePath);
+}
+
+// ============================================================================
+// ✅ АВТОПОДБОР ШИРИНЫ СТОЛБЦОВ key / label / oid / target
+// ============================================================================
+void DriverConfigEditorDialog::adjustParamsColumnWidths()
+{
+    // Столбцы: 0 = key, 1 = label, 2 = oid, 3 = target
+    const int minWidth = 60;
+    const int maxWidth = 400;   // защита от «полотна» из длинного OID
+
+    for (int col : {0, 1, 2, 4}) {
+        m_paramsTable->resizeColumnToContents(col);
+        const int w = m_paramsTable->columnWidth(col);
+        if (w < minWidth) m_paramsTable->setColumnWidth(col, minWidth);
+        else if (w > maxWidth) m_paramsTable->setColumnWidth(col, maxWidth);
+    }
 }

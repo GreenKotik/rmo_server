@@ -95,6 +95,8 @@ QJsonObject DriverConfigModel::toJson() const
 
 bool DriverConfigModel::fromJson(const QJsonObject &obj, QString *errorOut)
 {
+    Q_UNUSED(errorOut);
+
     model.clear();
     deviceIds.clear();
     params.clear();

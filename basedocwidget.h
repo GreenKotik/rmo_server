@@ -183,6 +183,8 @@ public:
     bool isAlarmSoundEnabled() const {
         return m_alarmSoundEnabled;
     }
+    // Перезапуск драйверов после изменения конфигурации
+    void reloadEquipmentDrivers();
 
 signals:
     void modifiedChanged(bool);
@@ -202,6 +204,7 @@ protected:
     void broadcastDocUpdate(const QJsonObject &payload);
     // ✅ НОВОЕ: Контекстное меню при правом клике в области документа
     void contextMenuEvent(QContextMenuEvent *event) override;
+    void resetWidgetState();   // сброс состояния при отсутствии оборудования
 
     QString m_filePath;
     QJsonObject m_fullDocument;

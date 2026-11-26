@@ -5,9 +5,12 @@
 #include "dataviewproxies.h"
 #include "highlightrowdelegate.h"
 #include "columnheaders.h"
-#include "dbloaderworker.h"   // ✅ ДОБАВИТЬ
-#include <QThread>            // ✅ ДОБАВИТЬ
-#include <QJsonObject>        // ✅ ДОБАВИТЬ
+#include "dbloaderworker.h"
+#include "alarmregistry.h"
+#include "progressdialog.h"
+#include "reportworker.h"
+#include <QThread>
+#include <QJsonObject>
 #include <QSqlQuery>
 #include <QSqlRecord>
 #include <QSqlError>
@@ -24,6 +27,14 @@
 #include <QJsonValue>
 #include <QFile>
 #include <QDir>
+#include <QFileDialog>
+#include <QTextDocument>
+#include <QPrinter>
+#include <QBuffer>
+#include <QPixmap>
+#include <QPageLayout>
+#include <QPageSize>
+#include <QMarginsF>
 
 // ============================================================================
 // КОНСТРУКТОР
@@ -1074,11 +1085,484 @@ void DataViewDialog::onLoadDataClicked()
     loadDataFromDB();
 }
 
+// ============================================================================
+// ✅ ОБРАБОТЧИК КНОПКИ ЭКСПОРТА — запускает экспорт в отдельном потоке
+// ============================================================================
 void DataViewDialog::onExportClicked()
 {
-    ui->statusLabel->setText("Экспорт...");
-    // TODO: следующая итерация
+    if (m_model->rowCount() == 0) {
+        QMessageBox::information(this, "Экспорт", "Нет данных для экспорта.");
+        return;
+    }
+
+    // ✅ Если предыдущий экспорт ещё идёт — игнорируем
+    if (m_exportActive) {
+        QMessageBox::information(this, "Экспорт", "Предыдущий экспорт ещё не завершён.");
+        return;
+    }
+
+    // ✅ Диалог сохранения с выбором формата
+    QString filter = "PDF документы (*.pdf);;HTML документы (*.html);;Все файлы (*.*)";
+    QString defaultName = QFileInfo(m_filePath).completeBaseName() + "_отчёт_" +
+                          QDate::currentDate().toString("yyyyMMdd") + ".pdf";
+
+    QString filePath = QFileDialog::getSaveFileName(
+        this,
+        "Сохранить отчёт (График + Таблица + Журнал аварий)",
+        QCoreApplication::applicationDirPath() + "/" + defaultName,
+        filter
+    );
+
+    if (filePath.isEmpty()) {
+        ui->statusLabel->setText("Экспорт отменён");
+        return;
+    }
+
+    bool isPdf = filePath.endsWith(".pdf", Qt::CaseInsensitive);
+    if (!isPdf && !filePath.endsWith(".html", Qt::CaseInsensitive)) {
+        filePath += ".pdf";
+        isPdf = true;
+    }
+
+    // ✅ Генерируем HTML в главном потоке (быстро, ~100-500 мс)
+    ui->statusLabel->setText("Генерация отчёта...");
+    QApplication::processEvents();
+
+    QString html = generateReportHtml(isPdf);
+    if (html.isEmpty()) {
+        QMessageBox::warning(this, "Ошибка", "Не удалось сгенерировать HTML отчёта.");
+        ui->statusLabel->setText("Ошибка экспорта");
+        return;
+    }
+
+    // ✅ Запускаем экспорт в отдельном потоке
+    startExport();
+
+    // ✅ Передаём задачу воркеру
+    m_exportWorker->setTask(html, filePath, isPdf);
+
+    // ✅ Запускаем поток (вызовет ReportWorker::generate())
+    m_exportThread->start();
 }
+
+// ============================================================================
+// ✅ ЗАПУСК ЭКСПОРТА В ОТДЕЛЬНОМ ПОТОКЕ
+// ============================================================================
+void DataViewDialog::startExport()
+{
+    m_exportActive = true;
+
+    // ✅ Блокируем кнопки
+    ui->btnLoad->setEnabled(false);
+    ui->btnExport->setEnabled(false);
+
+    // ✅ Создаём диалог прогресса
+    if (!m_exportProgressDialog) {
+        m_exportProgressDialog = new ProgressDialog(nullptr);
+        if (QWidget *top = window()) {
+            QRect g = top->geometry();
+            m_exportProgressDialog->move(
+                g.center() - QPoint(m_exportProgressDialog->width()  / 2,
+                                    m_exportProgressDialog->height() / 2));
+        }
+    }
+    m_exportProgressDialog->resetCancelled();
+    m_exportProgressDialog->setTitle("Экспорт отчёта");
+    m_exportProgressDialog->setPhase("Инициализация...");
+    m_exportProgressDialog->setRange(0, 100);
+    m_exportProgressDialog->setValue(0);
+    m_exportProgressDialog->setFormat("%p%");
+    m_exportProgressDialog->show();
+
+    // ✅ Создаём поток и воркер
+    m_exportThread = new QThread(this);
+    m_exportWorker = new ReportWorker();
+    m_exportWorker->moveToThread(m_exportThread);
+
+    // ✅ Подключаем сигналы
+    connect(m_exportThread, &QThread::started,
+            m_exportWorker, &ReportWorker::generate);
+
+    connect(m_exportWorker, &ReportWorker::progress,
+            this, &DataViewDialog::onExportProgress);
+
+    connect(m_exportWorker, &ReportWorker::finished,
+            this, &DataViewDialog::onExportFinished);
+
+    connect(m_exportThread, &QThread::finished,
+            m_exportWorker, &QObject::deleteLater);
+
+    connect(m_exportThread, &QThread::finished,
+            m_exportThread, &QObject::deleteLater);
+
+    connect(m_exportThread, &QThread::finished,
+            this, [this]() {
+                m_exportThread = nullptr;
+                m_exportWorker = nullptr;
+            });
+
+    // ✅ Обработка кнопки "Отмена" в диалоге прогресса
+    connect(m_exportProgressDialog, &ProgressDialog::cancelled,
+            this, [this]() {
+                if (m_exportWorker) {
+                    m_exportWorker->cancel();
+                }
+            });
+}
+
+// ============================================================================
+// ✅ СЛОТ: Обновление прогресса экспорта
+// ============================================================================
+void DataViewDialog::onExportProgress(int percent, const QString &phase)
+{
+    if (!m_exportProgressDialog) return;
+
+    m_exportProgressDialog->setPhase(phase);
+    m_exportProgressDialog->setValue(percent);
+    ui->statusLabel->setText(QString("Экспорт: %1 (%2%)").arg(phase).arg(percent));
+
+    QApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+}
+
+// ============================================================================
+// ✅ СЛОТ: Завершение экспорта
+// ============================================================================
+void DataViewDialog::onExportFinished(bool success, const QString &filePath,
+                                       const QString &errorMessage)
+{
+    // ✅ Останавливаем поток
+    if (m_exportThread && m_exportThread->isRunning()) {
+        m_exportThread->quit();
+        m_exportThread->wait(2000);
+    }
+
+    // ✅ Закрываем диалог прогресса
+    if (m_exportProgressDialog) {
+        m_exportProgressDialog->hide();
+    }
+
+    // ✅ Разблокируем UI
+    ui->btnLoad->setEnabled(true);
+    ui->btnExport->setEnabled(true);
+    m_exportActive = false;
+
+    if (success) {
+        ui->statusLabel->setText("Экспорт завершён: " + QFileInfo(filePath).fileName());
+        QMessageBox::information(this, "Экспорт завершён",
+            QString("Отчёт успешно сохранён в:\n%1\n\n"
+                    "(Файл можно открыть в браузере, Excel или PDF-ридере)")
+                .arg(QDir::toNativeSeparators(filePath)));
+    } else {
+        ui->statusLabel->setText("Ошибка экспорта");
+        if (!errorMessage.contains("отменён", Qt::CaseInsensitive)) {
+            QMessageBox::warning(this, "Ошибка экспорта", errorMessage);
+        } else {
+            ui->statusLabel->setText("Экспорт отменён");
+        }
+    }
+}
+
+void DataViewDialog::closeEvent(QCloseEvent *event)
+{
+    m_loadingActive = false;
+    if (m_loaderThread && m_loaderThread->isRunning()) {
+        if (m_loaderWorker) m_loaderWorker->cancel();
+        m_loaderThread->quit();
+        m_loaderThread->wait(2000);
+    }
+
+    // ✅ Остановка экспорта
+    m_exportActive = false;
+    if (m_exportWorker) {
+        m_exportWorker->cancel();
+    }
+    if (m_exportThread && m_exportThread->isRunning()) {
+        m_exportThread->quit();
+        m_exportThread->wait(2000);
+    }
+    if (m_exportProgressDialog) {
+        m_exportProgressDialog->hide();
+        delete m_exportProgressDialog;
+        m_exportProgressDialog = nullptr;
+    }
+
+    closeProgressDialog();
+    saveTreeState();
+    QDialog::closeEvent(event);
+}
+
+// ============================================================================
+// ✅ РАСШИФРОВКА КОДОВ АВАРИЙ (только текст, без кода)
+// Вход:  строка в формате DeviceErrors::toString() — "3;250;633;4500;"
+// Выход: список расшифрованных сообщений без кодов
+//        Пример: "Нет связи с устройством", "Неисправность датчика 1"
+// ============================================================================
+QStringList DataViewDialog::decodeErrorsString(const QString &errorsAll) const
+{
+    QStringList result;
+    const QStringList parts = errorsAll.split(';', Qt::SkipEmptyParts);
+    if (parts.size() <= 1) return result;   // "0;" или пусто — аварий нет
+
+    for (int i = 1; i < parts.size(); ++i) {
+        bool ok = false;
+        const int code = parts[i].trimmed().toInt(&ok);
+        if (!ok || code <= 0) continue;
+
+        const QString msg = AlarmRegistry::instance().getMessage(code);
+        // ✅ Только расшифровка, без кода
+        result << (msg.isEmpty() ? QStringLiteral("Неизвестная авария") : msg);
+    }
+    return result;
+}
+
+// ============================================================================
+// ✅ ИЗВЛЕЧЕНИЕ КОДОВ АВАРИЙ (для определения статуса — critical/warning/info)
+// Вход:  "3;250;633;4500;"
+// Выход: список кодов [250, 633, 4500]
+// ============================================================================
+QList<int> DataViewDialog::getErrorCodes(const QString &errorsAll) const
+{
+    QList<int> codes;
+    const QStringList parts = errorsAll.split(';', Qt::SkipEmptyParts);
+    if (parts.size() <= 1) return codes;
+
+    for (int i = 1; i < parts.size(); ++i) {
+        bool ok = false;
+        const int code = parts[i].trimmed().toInt(&ok);
+        if (ok && code > 0) codes << code;
+    }
+    return codes;
+}
+
+// ============================================================================
+// ✅ ГЕНЕРАЦИЯ HTML-КОДА ОТЧЁТА
+// isPdf = true  → явные размеры в пикселях (для PDF)
+// isPdf = false → CSS width:100% (для HTML)
+// ============================================================================
+QString DataViewDialog::generateReportHtml(bool isPdf) const
+{
+    QString html;
+    html += "<!DOCTYPE html><html><head><meta charset=\"UTF-8\">";
+    html += "<style>";
+
+    // ✅ margin: 0 — поля задаёт QPrinter, иначе будет двойной отступ
+    html += "body { font-family: Arial, sans-serif; margin: 0; font-size: 10pt; }";
+    html += "h2 { color: #005A9E; border-bottom: 2px solid #005A9E; padding-bottom: 5px; font-size: 16pt; }";
+    html += "h3 { color: #005A9E; margin-top: 15px; font-size: 13pt; }";
+    html += "p  { font-size: 10pt; margin: 5px 0; }";
+
+    // --- График ---
+    html += ".graph-container { text-align: left; margin: 0; page-break-after: always; }";
+
+    // ✅ РАЗНЫЕ СТИЛИ ДЛЯ PDF И HTML
+    if (isPdf) {
+        // PDF: размеры заданы атрибутами <img>, CSS не трогает
+        html += ".graph-container img { border: none; }";
+    } else {
+        // HTML: график на всю ширину контейнера
+        html += ".graph-container img { width: 100%; height: auto; border: none; }";
+    }
+
+    // --- Таблицы ---
+    html += "table { border-collapse: collapse; width: 100%; margin-top: 10px; "
+            "font-size: 9pt; page-break-inside: auto; }";
+    html += "tr { page-break-inside: avoid; page-break-after: auto; }";
+    html += "thead { display: table-header-group; }";
+    html += "th, td { border: 1px solid #D0D0D0; padding: 4px 6px; "
+            "text-align: center; vertical-align: middle; }";
+    html += "th { background-color: #005A9E; color: white; font-weight: bold; font-size: 9pt; }";
+    html += "tr:nth-child(even) { background-color: #F8F8F8; }";
+
+    // --- Цвета аварий ---
+    html += ".alarm-critical { color: #C62828; font-weight: bold; }";
+    html += ".alarm-warning { color: #E65100; }";
+    html += ".alarm-info { color: #2E7D32; }";
+    html += ".no-alarms { color: #2E7D32; font-weight: bold; padding: 10px; }";
+
+    html += "@page { size: A4 landscape; margin: 10mm; }";
+    html += "</style></head><body>";
+
+    // ========================================================================
+    // 1. Заголовок
+    // ========================================================================
+    html += QString("<h2>Отчёт по документу: %1</h2>")
+                .arg(QFileInfo(m_filePath).fileName().toHtmlEscaped());
+    html += QString("<p>Период: <b>%1</b> – <b>%2</b></p>")
+               .arg(ui->dateStart->date().toString("dd.MM.yyyy"))
+               .arg(ui->dateEnd->date().toString("dd.MM.yyyy"));
+    html += QString("<p>Всего записей: <b>%1</b>; Аварийных: <b>%2</b></p>")
+               .arg(m_model->rowCount())
+               .arg(m_journalProxy ? m_journalProxy->rowCount() : 0);
+
+    // ========================================================================
+    // 2. График
+    // ========================================================================
+    html += "<h3>График изменения показаний</h3>";
+    html += "<div class=\"graph-container\">";
+
+    QPixmap pixmap = ui->graph->toPixmap(0, 0, 2.0);
+    QByteArray ba;
+    QBuffer buffer(&ba);
+    pixmap.save(&buffer, "PNG");
+
+    const QString base64Image = QString::fromLatin1(ba.toBase64());
+
+    // ✅ РАЗНЫЕ ТЕГИ <img> ДЛЯ PDF И HTML
+    if (isPdf) {
+        // PDF: явные размеры в пикселях
+        const QSize imgSize = reportGraphSize();
+        html += QString("<img src=\"data:image/png;base64,%1\" "
+                        "width=\"%2\" height=\"%3\" alt=\"График\">")
+                    .arg(base64Image)
+                    .arg(imgSize.width())
+                    .arg(imgSize.height());
+    } else {
+        // HTML: без явных размеров, CSS width:100%
+        html += QString("<img src=\"data:image/png;base64,%1\" alt=\"График\">")
+                    .arg(base64Image);
+    }
+
+    html += "</div>";
+
+    // ========================================================================
+    // 3. Журнал аварий (только расшифровка, без кодов)
+    // ========================================================================
+    html += "<h3>Журнал аварийных сообщений</h3>";
+
+    int alarmRows = 0;
+    QString alarmTable;
+
+    if (m_errorColumnIndex >= 0 && m_timeColumnIndex >= 0) {
+        const QVector<MeasurementsModel::Row> &allRows = m_model->rows();
+
+        for (int row = 0; row < allRows.size(); ++row) {
+            const auto &r = allRows[row];
+            if (m_errorColumnIndex >= r.values.size()) continue;
+
+            const QString errorsRaw = r.values[m_errorColumnIndex].toString();
+            const QList<int> codes = getErrorCodes(errorsRaw);
+            const QStringList messages = decodeErrorsString(errorsRaw);
+
+            if (messages.isEmpty()) continue;
+
+            ++alarmRows;
+
+            const QString timeStr = r.timestamp.isValid()
+                ? r.timestamp.toString("dd.MM.yyyy hh:mm:ss")
+                : r.values.value(m_timeColumnIndex).toString();
+
+            alarmTable += "<tr>";
+            alarmTable += QString("<td style=\"white-space:nowrap; min-width:180px;\">%1</td>")
+                              .arg(timeStr.toHtmlEscaped());
+
+            QString escaped;
+            for (int k = 0; k < messages.size(); ++k) {
+                const int code = (k < codes.size()) ? codes[k] : 0;
+                const int status = AlarmRegistry::instance().getStatus(code);
+                QString cssClass;
+                if (status == 1) cssClass = "alarm-critical";
+                else if (status == 2) cssClass = "alarm-warning";
+                else cssClass = "alarm-info";
+
+                escaped += QString("<span class=\"%1\">%2</span><br>")
+                               .arg(cssClass)
+                               .arg(messages[k].toHtmlEscaped());
+            }
+            if (escaped.endsWith("<br>")) escaped.chop(4);
+
+            alarmTable += QString("<td style=\"text-align:left;\">%1</td></tr>")
+                              .arg(escaped);
+        }
+    }
+
+    if (alarmRows == 0) {
+        html += "<p class=\"no-alarms\">Аварийных сообщений за выбранный период "
+                "не зарегистрировано.</p>";
+    } else {
+        html += QString("<p>Всего аварийных записей: <b>%1</b></p>").arg(alarmRows);
+        html += "<table><thead><tr>"
+                "<th style=\"min-width:180px; white-space:nowrap;\">Дата и время</th>"
+                "<th>Аварийные сообщения</th>"
+                "</tr></thead><tbody>";
+        html += alarmTable;
+        html += "</tbody></table>";
+    }
+
+    // ========================================================================
+    // 4. Таблица данных (в столбце ErrorsAll — только расшифровка, без кодов)
+    // ========================================================================
+    html += "<div style=\"page-break-before: always;\">";
+    html += "<h3>Табличные данные</h3>";
+    html += "<table>";
+
+    html += "<thead><tr>";
+    for (int col = 0; col < m_dataProxy->columnCount(); ++col) {
+        QString headerText = m_dataProxy->headerData(col, Qt::Horizontal).toString();
+
+        if (headerText == "Дата и время" || headerText == "Дата_и_время") {
+            html += QString("<th style=\"min-width:180px; white-space:nowrap;\">%1</th>")
+                        .arg(headerText.toHtmlEscaped());
+        } else {
+            html += QString("<th>%1</th>").arg(headerText.toHtmlEscaped());
+        }
+    }
+    html += "</tr></thead><tbody>";
+
+    int rowsToExport = qMin(m_dataProxy->rowCount(), 5000);
+    for (int row = 0; row < rowsToExport; ++row) {
+        html += "<tr>";
+        for (int col = 0; col < m_dataProxy->columnCount(); ++col) {
+            const QModelIndex idx = m_dataProxy->index(row, col);
+            const QModelIndex srcIdx = m_dataProxy->mapToSource(idx);
+
+            if (srcIdx.isValid() && srcIdx.column() == m_errorColumnIndex) {
+                const QString rawErrors =
+                    m_dataProxy->data(idx, Qt::DisplayRole).toString();
+                const QList<int> codes = getErrorCodes(rawErrors);
+                const QStringList messages = decodeErrorsString(rawErrors);
+
+                if (messages.isEmpty()) {
+                    html += "<td></td>";
+                } else {
+                    QString escaped;
+                    for (int k = 0; k < messages.size(); ++k) {
+                        const int code = (k < codes.size()) ? codes[k] : 0;
+                        const int status = AlarmRegistry::instance().getStatus(code);
+                        QString cssClass;
+                        if (status == 1) cssClass = "alarm-critical";
+                        else if (status == 2) cssClass = "alarm-warning";
+                        else cssClass = "alarm-info";
+
+                        escaped += QString("<span class=\"%1\">%2</span><br>")
+                                       .arg(cssClass)
+                                       .arg(messages[k].toHtmlEscaped());
+                    }
+                    if (escaped.endsWith("<br>")) escaped.chop(4);
+                    html += QString("<td style=\"text-align:left;\">%1</td>").arg(escaped);
+                }
+                continue;
+            }
+
+            const QString cellText = m_dataProxy->data(idx, Qt::DisplayRole).toString();
+            html += QString("<td>%1</td>").arg(cellText.toHtmlEscaped());
+        }
+        html += "</tr>";
+    }
+
+    if (m_dataProxy->rowCount() > 5000) {
+        html += QString("<tr><td colspan=\"%1\" style=\"color:red; font-weight:bold;\">"
+                        "Показаны первые 5000 записей из %2</td></tr>")
+                   .arg(m_dataProxy->columnCount())
+                   .arg(m_dataProxy->rowCount());
+    }
+
+    html += "</tbody></table>";
+    html += "</div>";
+
+    html += "</body></html>";
+    return html;
+}
+
 
 void DataViewDialog::onTreeItemChanged(QTreeWidgetItem *item, int /*column*/)
 {
@@ -1411,24 +1895,7 @@ void DataViewDialog::restoreTreeState()
     qDebug() << "[DataViewDialog] Состояние дерева восстановлено из:" << statePath;
 }
 
-void DataViewDialog::closeEvent(QCloseEvent *event)
-{
-    // ✅ Сообщаем, что загрузки больше нет — чтобы processEvents
-    //    в updateProgressAndProcess не пытался обращаться к this.
-    m_loadingActive = false;
 
-    if (m_loaderThread && m_loaderThread->isRunning()) {
-        if (m_loaderWorker) m_loaderWorker->cancel();
-        m_loaderThread->quit();
-        m_loaderThread->wait(2000);
-    }
-
-    // ✅ Прогресс-диалог скрываем (не удаляем — он переиспользуемый)
-    closeProgressDialog();
-
-    saveTreeState();
-    QDialog::closeEvent(event);
-}
 
 // ============================================================================
 // Рисует вертикальные зелёные пунктирные линии на границах суток,
@@ -1582,7 +2049,6 @@ void DataViewDialog::applyColumnWidths()
 {
     // Таблица данных: столбцы соответствуют видимым столбцам прокси
     // (прокси меняет порядок и индексы, поэтому сопоставляем через sourceModel).
-    QHeaderView *hData = ui->tableData->horizontalHeader();
     for (int proxyCol = 0; proxyCol < m_dataProxy->columnCount(); ++proxyCol) {
         const QModelIndex proxyIdx = m_dataProxy->index(0, proxyCol);
         const QModelIndex srcIdx = m_dataProxy->mapToSource(proxyIdx);
@@ -1596,7 +2062,6 @@ void DataViewDialog::applyColumnWidths()
     }
 
     // Журнал: обычно всего 2 столбца (Дата_и_время + ErrorsAll)
-    QHeaderView *hJournal = ui->tableJournal->horizontalHeader();
     for (int proxyCol = 0; proxyCol < m_journalProxy->columnCount(); ++proxyCol) {
         const QModelIndex proxyIdx = m_journalProxy->index(0, proxyCol);
         const QModelIndex srcIdx = m_journalProxy->mapToSource(proxyIdx);
@@ -2139,4 +2604,57 @@ void DataViewDialog::updateCalendarHighlights()
 
     applyToDateEdit(ui->dateStart);
     applyToDateEdit(ui->dateEnd);
+}
+
+// ============================================================================
+// ✅ РАЗМЕР ГРАФИКА ДЛЯ ОТЧЁТА
+// Ширина = печатное поле страницы (A4 landscape − поля), в px при 96 dpi.
+// Высота = ширина × (высота виджета / ширина виджета) — пропорции сохраняются.
+// ============================================================================
+QSize DataViewDialog::reportGraphSize() const
+{
+    // Должны совпадать с настройками QPrinter в exportToPdf()/ReportWorker
+    QPageLayout layout(QPageSize(QPageSize::A4),
+                       QPageLayout::Landscape,
+                       QMarginsF(10, 10, 10, 10),
+                       QPageLayout::Millimeter);
+
+    const QRectF paintMm = layout.paintRect(QPageLayout::Millimeter);
+
+    const double dpi = 96.0;   // CSS-пиксель = 1/96 дюйма
+    int w = qRound(paintMm.width() / 25.4 * dpi);
+    if (w < 100) w = 1000;     // страховка
+
+    QSize gs = ui->graph->size();
+    if (gs.width() <= 0 || gs.height() <= 0)
+        gs = QSize(1000, 400);
+
+    const double aspect = static_cast<double>(gs.height()) / gs.width();
+    const int h = qMax(1, qRound(w * aspect));
+
+    return QSize(w, h);
+}
+
+// ============================================================================
+// ✅ ЭКСПОРТ В PDF (96 dpi: пиксель HTML == пиксель страницы)
+// ============================================================================
+bool DataViewDialog::exportToPdf(const QString &filePath) const
+{
+    QPrinter printer(QPrinter::HighResolution);
+    printer.setOutputFormat(QPrinter::PdfFormat);
+    printer.setOutputFileName(filePath);
+    printer.setPageSize(QPageSize(QPageSize::A4));
+    printer.setPageOrientation(QPageLayout::Landscape);
+    printer.setPageMargins(QMarginsF(10, 10, 10, 10), QPageLayout::Millimeter);
+
+    // ✅ Ключевое: 1 px документа = 1 px страницы (как в расчёте reportGraphSize)
+    printer.setResolution(96);
+
+    QTextDocument doc;
+    doc.setHtml(generateReportHtml(true));  // ✅ PDF
+    doc.setPageSize(printer.pageRect(QPrinter::DevicePixel).size());
+    doc.print(&printer);
+
+    qDebug() << "[DataViewDialog] Экспорт в PDF завершён:" << filePath;
+    return true;
 }
