@@ -119,7 +119,8 @@ void PeredatchikWidget::processPollResult(int chainId, int deviceIndex,
                     tData.temperatures[i] = tempData->temperatures[i];
                 }
                 tData.errorsTemperatura = devErrors;
-                // ✅ НЕ трогаем tData.timestamp — его обновит updateUIFromBuffer()
+                // Передаем строку протокола
+                tData.ProtokolTemper = tempData->protocol;
             });
         }
     }

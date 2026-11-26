@@ -233,30 +233,55 @@ void PollScheduler::start()
     }
 }
 
+// ============================================================================
+// ✅ СИНХРОННАЯ ОСТАНОВКА ПЛАНИРОВЩИКА
+// Гарантирует, что после возврата из stop() ВСЕ потоки завершены,
+// и можно безопасно удалять цепочки и создавать новые.
+// ============================================================================
 void PollScheduler::stop()
 {
+    // ✅ Защита от рекурсивных вызовов
+    if (m_stopping) {
+        qDebug() << "[PollScheduler] stop() уже выполняется, пропускаем";
+        return;
+    }
+    m_stopping = true;
+
     qDebug() << "[PollScheduler] Остановка планировщика...";
 
     // 1. Останавливаем таймер
-    m_pollTimer->stop();
+    if (m_pollTimer) {
+        m_pollTimer->stop();
+    }
 
-    // 2. Останавливаем все цепочки
+    // 2. Останавливаем все цепочки через BlockingQueuedConnection
+    //    Это гарантирует, что chain->stop() выполнится в рабочем потоке
+    //    и мы дождёмся его завершения
     for (PollChain *chain : m_fastChains) {
-        if (chain) chain->stop();
+        if (chain) {
+            QMetaObject::invokeMethod(chain, "stop", Qt::BlockingQueuedConnection);
+        }
     }
     for (PollChain *chain : m_slowChains) {
-        if (chain) chain->stop();
-    }
-
-    // 3. Останавливаем все потоки
-    for (QThread *thread : m_threads) {
-        if (thread && thread->isRunning()) {
-            thread->quit();
-            thread->wait(3000);  // Ждём завершения потока
+        if (chain) {
+            QMetaObject::invokeMethod(chain, "stop", Qt::BlockingQueuedConnection);
         }
     }
 
-    // 4. Удаляем цепочки вручную
+    // 3. Останавливаем и ждём завершения всех потоков
+    for (QThread *thread : m_threads) {
+        if (thread && thread->isRunning()) {
+            thread->quit();
+            // ✅ Ждём без таймаута — гарантируем завершение
+            if (!thread->wait(5000)) {
+                qWarning() << "[PollScheduler] Поток не завершился за 5 сек, принудительное завершение";
+                thread->terminate();
+                thread->wait(1000);
+            }
+        }
+    }
+
+    // 4. Удаляем цепочки
     for (PollChain *chain : m_fastChains) {
         delete chain;
     }
@@ -264,7 +289,7 @@ void PollScheduler::stop()
         delete chain;
     }
 
-    // 5. Удаляем потоки вручную
+    // 5. Удаляем потоки
     for (QThread *thread : m_threads) {
         delete thread;
     }
@@ -274,16 +299,16 @@ void PollScheduler::stop()
     m_slowChains.clear();
     m_threads.clear();
 
-    // ✅ НОВОЕ: обнуляем указатели на Time Pool
+    // 7. Обнуляем указатели на Time Pool
     m_timePoolChain = nullptr;
     m_timePoolThread = nullptr;
-
     m_fastActiveChains = 0;
     m_slowActiveChains = 0;
-    m_fastCycleInProgress = false;   // ✅ ДОБАВИТЬ
-    m_slowCycleInProgress = false;   // ✅ ДОБАВИТЬ
+    m_fastCycleInProgress = false;
+    m_slowCycleInProgress = false;
 
-    qDebug() << "[PollScheduler] Остановлен корректно";
+    m_stopping = false;
+    qDebug() << "[PollScheduler] Остановлен корректно (все потоки завершены)";
 }
 
 void PollScheduler::setPollingInterval(int msec)

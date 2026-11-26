@@ -53,40 +53,54 @@ void ModulatorDriver::setDeviceSettings(const QJsonObject &settings)
 }
 
 // ============================================================================
-// ✅ ПОДКЛЮЧЕНИЕ
+// ✅ ПОДКЛЮЧЕНИЕ (только проверка конфигурации)
+//
+// Реальная проверка доступности устройства происходит в poll() через
+// retry + early exit. Это экономит 2 секунды при каждом connect()
+// и устраняет дублирование работы.
 // ============================================================================
 bool ModulatorDriver::connect()
 {
+    // 1. Проверка валидности JSON-конфига модели
     if (!m_config.isValid()) {
-        qWarning() << "[ModulatorDriver] Нет конфига, подключение невозможно";
+        qWarning() << "[ModulatorDriver] Конфиг модели не загружен, подключение невозможно";
+        m_connected = false;
         return false;
     }
+
+    // 2. Проверка IP-адреса
     if (m_ip.isEmpty()) {
         qWarning() << "[ModulatorDriver] IP-адрес не указан!";
+        m_connected = false;
         return false;
     }
 
-    // Проверяем доступность через GET первого параметра из конфига
+    // 3. Проверка порта
+    if (m_port <= 0 || m_port > 65535) {
+        qWarning() << "[ModulatorDriver] Неверный порт:" << m_port;
+        m_connected = false;
+        return false;
+    }
+
+    // 4. Проверка наличия параметров в конфиге
     const QVector<ModulatorParam> &params = m_config.params();
     if (params.isEmpty()) {
-        qWarning() << "[ModulatorDriver] В конфиге нет параметров";
+        qWarning() << "[ModulatorDriver] В конфиге модели нет параметров";
+        m_connected = false;
         return false;
     }
 
-    QVariant probe;
-    const ModulatorParam &first = params.first();
-    if (m_snmp.get(m_ip, m_port, m_community, first.oid, probe, 2000)) {
-        m_connected = true;
-        emit connected(m_deviceId);
-        qDebug() << "[ModulatorDriver] Подключено к" << m_ip
-                 << "первый параметр" << first.key << "=" << probe;
-        return true;
-    }
+    // ✅ Только проверка конфигурации — без SNMP-запроса
+    m_connected = true;
+    emit connected(m_deviceId);
 
-    m_connected = false;
-    qWarning() << "[ModulatorDriver] Ошибка подключения к" << m_ip
-               << "причина:" << m_snmp.lastError();
-    return false;
+    qDebug() << "[ModulatorDriver] Конфигурация подключения OK:"
+             << "IP=" << m_ip
+             << "Port=" << m_port
+             << "Community=" << m_community
+             << "модель=" << m_config.model()
+             << "параметров=" << params.size();
+    return true;
 }
 
 void ModulatorDriver::disconnect()
@@ -96,13 +110,17 @@ void ModulatorDriver::disconnect()
 }
 
 // ============================================================================
-// ✅ ОПРОС
+// ✅ ОПРОС С RETRY + EARLY EXIT + ПРОТОКОЛОМ
 //
 // Семантика oidTodo:
 //   • oidTodo: true  — заглушка, ещё не выверен по MIB. Провал ожидаем,
 //                       авария 1601 НЕ ставится, лог не пишется.
 //   • oidTodo: false — реальный OID. Провал = авария 1601 + одна строка
 //                       qWarning за цикл со списком непрочитанных ключей.
+//
+// Early exit:
+//   • Если 3 реальных OID подряд не ответили — выходим из цикла,
+//     не опрашивая остальные. Экономит время при потере связи.
 // ============================================================================
 std::shared_ptr<IDeviceData> ModulatorDriver::poll()
 {
@@ -127,23 +145,60 @@ std::shared_ptr<IDeviceData> ModulatorDriver::poll()
     int  failedTodoCount = 0;       // заглушки, не прочитались (не авария)
     QStringList failedRealKeys;     // ключи реальных, для одной строки лога
 
+    // ✅ НОВОЕ: Протокол опроса
+    QStringList protocolParts;
+
+    // ✅ НОВОЕ: Счётчик последовательных неудач реальных OID для early exit
+    int consecutiveRealFails = 0;
+    const int EARLY_EXIT_THRESHOLD = 3;  // после 3 подряд — выходим
+
+    // ✅ НОВОЕ: Флаг потери связи
+    bool connectionLost = false;
+
     for (const ModulatorParam &p : m_config.params()) {
+        // ✅ EARLY EXIT: если связь уже потеряна — пропускаем остальные
+        if (connectionLost) {
+            qDebug() << "[ModulatorDriver] Early exit: связь потеряна, пропускаем" << p.key;
+            protocolParts << QString("%1:SKIP").arg(p.key);
+            continue;
+        }
+
         if (readParam(p, *data)) {
+            // ✅ Успех — сбрасываем счётчик последовательных неудач
+            consecutiveRealFails = 0;
+
+            // ✅ Добавляем в протокол
+            if (p.oidTodo) {
+                protocolParts << QString("%1:TODO_OK").arg(p.key);
+            } else {
+                protocolParts << QString("%1:OK").arg(p.key);
+            }
             continue;   // прочитался — идём дальше
         }
 
+        // ✅ Неудача
         if (p.oidTodo) {
             ++failedTodoCount;      // тихо, без аварии
+            protocolParts << QString("%1:TODO_ERR").arg(p.key);
         } else {
             ++failedRealCount;
             failedRealKeys << p.key;
+            protocolParts << QString("%1:ERR").arg(p.key);
+
+            // ✅ Считаем последовательные неудачи реальных OID
+            ++consecutiveRealFails;
+
+            // ✅ EARLY EXIT: если 3 реальных подряд не ответили — помечаем потерю связи
+            if (consecutiveRealFails >= EARLY_EXIT_THRESHOLD) {
+                qWarning() << "[ModulatorDriver] Early exit: 3 реальных OID подряд не ответили";
+                connectionLost = true;
+            }
         }
     }
 
     // 3. Авария 1601 — только за реальные OID
     if (failedRealCount > 0) {
         data->errors.addCode(1601);   // "Модулятор: ошибка чтения параметра"
-
         // Одна строка за цикл вместо N
         qWarning() << "[ModulatorDriver] Не прочитано параметров:"
                    << failedRealCount
@@ -161,12 +216,21 @@ std::shared_ptr<IDeviceData> ModulatorDriver::poll()
     // 5. Применяем правила аварий из конфига
     applyAlarmRules(*data);
 
+    // ✅ НОВОЕ: Сохраняем протокол
+    data->protocol = protocolParts.join("; ");
+    qDebug() << "[ModulatorDriver] Протокол опроса:" << data->protocol;
+
     emit pollCompleted(m_deviceId, data);
     return data;
 }
 
 // ============================================================================
-// ✅ ЧТЕНИЕ ОДНОГО ПАРАМЕТРА
+// ✅ ЧТЕНИЕ ОДНОГО ПАРАМЕТРА С RETRY
+//
+// Логика:
+//   • 3 попытки с timeout 2000 мс
+//   • Если все 3 не удались — возвращаем false
+//   • Если хоть одна удалась — возвращаем true
 //
 // Логирование ошибок — НЕ здесь, а в poll() одной строкой за цикл.
 // Для oidTodo-заглушек — тихо, без лога и без аварии.
@@ -180,8 +244,27 @@ bool ModulatorDriver::readParam(const ModulatorParam &p, ModulatorData &data)
         return false;
     }
 
+    // ✅ НАСТРОЙКИ RETRY
+    const int SNMP_TIMEOUT = 2000;  // мс
+    const int SNMP_RETRIES = 3;     // всего 3 попытки
+
     QVariant v;
-    if (!m_snmp.get(m_ip, m_port, m_community, p.oid, v, 2000)) {
+    bool ok = false;
+    int retries = SNMP_RETRIES;
+
+    while (retries-- > 0) {
+        ok = m_snmp.get(m_ip, m_port, m_community, p.oid, v, SNMP_TIMEOUT);
+        if (ok) break;
+
+        // Логируем только для реальных OID (не для заглушек)
+        if (!p.oidTodo) {
+            qWarning() << "[ModulatorDriver] Попытка опроса" << p.key
+                       << "неудачна, осталось попыток:" << retries
+                       << "причина:" << m_snmp.lastError();
+        }
+    }
+
+    if (!ok) {
         // Никакого qWarning: poll() соберёт статистику и напишет одну строку.
         // Для oidTodo это вообще норма (OID ещё не выверен по MIB).
         return false;

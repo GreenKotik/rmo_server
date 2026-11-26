@@ -299,6 +299,7 @@ private slots:
     void updateWindowTitle();
     void showDatabaseConfig();
     void onViewDataAction();
+    void onViewDatabaseAction();
     void showUserActionLog();
     void onShiftComboBoxChanged(int index);
     void showDriverConfigEditor();

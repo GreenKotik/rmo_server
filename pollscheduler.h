@@ -68,6 +68,10 @@ public:
         QMutexLocker locker(&m_timePoolMutex);
         m_lastTimePoolTime = time;
     }
+    // ✅ НОВОЕ: Проверка наличия активных цепочек
+    bool hasActiveChains() const {
+        return !m_fastChains.empty() || !m_slowChains.empty();
+    }
 
 signals:
     // ✅ НОВЫЙ СИГНАЛ: Начало цикла опроса (для синхронного мигания индикаторов)

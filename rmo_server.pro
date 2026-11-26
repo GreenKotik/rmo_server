@@ -33,12 +33,14 @@ unix:!macx {
 # СОРСЫ
 # =====================================================
 SOURCES += \
+    qaesencryption.cpp \
     alarmpanel.cpp \
     alarmregistry.cpp \
     alarmsoundplayer.cpp \
     boreas3driver.cpp \
     changepassworddialog.cpp \
     commandconfirmdialog.cpp \
+    databasedialog.cpp \
     dataviewdialog.cpp \
     dataviewproxies.cpp \
     dbloaderworker.cpp \
@@ -80,6 +82,7 @@ SOURCES += \
     useractionlogdialog.cpp
 
 HEADERS += \
+    qaesencryption.h \
     alarmpanel.h \
     alarmregistry.h \
     alarmsoundplayer.h \
@@ -92,6 +95,7 @@ HEADERS += \
     commandconfirmdialog.h \
     connectionparamsdialog.h \
     databaseconfigdialog.h \
+    databasedialog.h \
     databaseinitwizard.h \
     databuffer.h \
     dataviewdialog.h \
@@ -126,6 +130,7 @@ HEADERS += \
     pollscheduler.h \
     progressdialog.h \
     qcustomplot.h \
+    reportworker.h \
     ringindicator.h \
     screenconfigdialog.h \
     databasemanager.h \
@@ -142,6 +147,7 @@ HEADERS += \
 
 FORMS += \
     antennaform.ui \
+    databasedialog.ui \
     dataviewdialog.ui \
     modulatortab.ui \
     peredatchikform.ui \

@@ -133,10 +133,14 @@ protected:
 private slots:
     void onCancelClicked() {
         m_cancelled = true;
+        emit cancelled();
         m_cancelBtn->setEnabled(false);
         m_cancelBtn->setText("Отмена...");
         m_phaseLabel->setText("Останавливаем загрузку...");
     }
+
+signals:
+    void cancelled();
 
 private:
     QLabel       *m_titleLabel = nullptr;

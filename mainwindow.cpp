@@ -1,4 +1,5 @@
 #include "mainwindow.h"
+#include "databasedialog.h"
 #include "screenconfigdialog.h"
 #include "antennawidget.h"
 #include "peredatchikwidget.h"
@@ -1309,6 +1310,10 @@ void MainWindow::setupActions()
     // ✅ НОВОЕ МЕНЮ: Отчёт
     QMenu *reportMenu = menuBar()->addMenu("&Отчёт");
     reportMenu->addAction(viewDataAct);
+    // ✅ Пункт: Просмотр базы данных
+    QAction *viewDatabaseAct = new QAction("Просмотр базы данных", this);
+    connect(viewDatabaseAct, &QAction::triggered, this, &MainWindow::onViewDatabaseAction);
+    reportMenu->addAction(viewDatabaseAct);
 
     // ✅ Меню «Сервис»: редактор конфигов драйверов
     QMenu *serviceMenu = menuBar()->addMenu("&Сервис");
@@ -2937,7 +2942,30 @@ QString MainWindow::getCurrentUser() const
     return effectiveUserName();
 }
 
+void MainWindow::onViewDatabaseAction()
+{
+    // Получаем текущий активный документ
+    BaseDocWidget *currentDoc = getCurrentDocument();
+    if (!currentDoc) {
+        QMessageBox::warning(this, "Ошибка", "Нет активного документа");
+        return;
+    }
 
+    // Определяем тип документа для передачи в диалог
+    int docType = 0;
+    switch (currentDoc->docType()) {
+        case DocType::Antenna:     docType = 1; break;
+        case DocType::Transmitter: docType = 2; break;
+        case DocType::Energo:      docType = 3; break;
+        case DocType::Modulator:   docType = 4; break;
+        default: return;
+    }
+
+    // Создаём и показываем диалог просмотра базы данных
+    DatabaseDialog *dlg = new DatabaseDialog(currentDoc->filePath(), docType, this);
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    dlg->show();
+}
 
 
 
