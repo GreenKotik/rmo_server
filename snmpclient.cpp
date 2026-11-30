@@ -790,17 +790,19 @@ bool SnmpClient::discoverEngine(const QString &ip, int port,
     qDebug() << "[SnmpClient] SNMPv3 discovery для" << ip << ":" << port
              << "user:" << user.username;
 
-    // Пакет: msgFlags = 0x04 (reportable), engineID пустой, boots=0, time=0,
-    // securityLevel = noAuthNoPriv (authKey/privKey пустые, HMAC/AES не считаются).
+    // ✅ КРИТИЧЕСКИ ВАЖНО: Для discovery ВСЕГДА отправляем ПУСТОЙ engineID.
+    // Это заставит агент вернуть Report PDU с его реальными engineID, boots и time.
+    // Если отправить известный engineID с time=0, агент отбросит пакет как "out of time window".
     QByteArray packet = buildV3Packet(
         SNMP_PDU_GET, user,
         "1.3.6.1.6.3.10.2.1.1.0",   // usmStatsUnknownEngineIDs
-        QByteArray(), 0, 0,          // engineId пустой, boots=0, time=0
+        QByteArray(), 0, 0,          // engineId ПУСТОЙ, boots=0, time=0
         0x04,                        // reportable, noAuthNoPriv
         QByteArray(),                // authKey пустой
-        QByteArray(),                // ✅ privKey пустой (новый аргумент)
+        QByteArray(),                // privKey пустой
         m_requestId++
     );
+
     if (packet.isEmpty()) {
         m_lastError = "SNMPv3 discovery: ошибка сборки пакета";
         qWarning() << "[SnmpClient]" << m_lastError;
@@ -814,11 +816,12 @@ bool SnmpClient::discoverEngine(const QString &ip, int port,
         return false;
     }
 
-    // ✅ Новая сигнатура: parseV3Response(response, user, cache, oid, value, errStatus)
     QString oid;
     QVariant val;
     int errStatus = 0;
-    if (!parseV3Response(response, user, cache, oid, val, errStatus)) {
+    bool isReport = false;
+
+    if (!parseV3Response(response, user, cache, oid, val, errStatus, &isReport)) {
         m_lastError = "SNMPv3 discovery: parse error";
         qWarning() << "[SnmpClient]" << m_lastError;
         return false;
@@ -830,8 +833,6 @@ bool SnmpClient::discoverEngine(const QString &ip, int port,
         return false;
     }
 
-    // parseV3Response уже обновил cache.engineId/boots/time,
-    // но на всякий случай проставим lastUpdateMs и сбросим ключи.
     cache.lastUpdateMs = QDateTime::currentMSecsSinceEpoch();
     cache.keysValid = false;
     cache.authKey.clear();
@@ -988,26 +989,38 @@ QByteArray SnmpClient::buildV3Packet(quint8 pduType, const SnmpV3User &user,
     QByteArray finalScopedPdu = scopedPdu;
     QByteArray privParams;
     if (msgFlags & 0x02) {
-        QByteArray salt(8, 0);
-        for (int i = 0; i < 8; ++i) {
-            salt[i] = static_cast<char>(QRandomGenerator::global()->bounded(256));
-        }
-        const QByteArray iv = buildAesIv(engineBoots, engineTime, salt);
+        if (user.privProtocol.compare("DES", Qt::CaseInsensitive) == 0) {
+            // ✅ DES-CBC (RFC 3414)
+            QByteArray desSalt;
+            QByteArray cipher = encryptScopedPduDes(scopedPdu, privKey, engineBoots, desSalt);
+            if (cipher.isEmpty()) {
+                qWarning() << "[SnmpClient] buildV3Packet: DES-шифрование не удалось";
+                return QByteArray();
+            }
+            finalScopedPdu = cipher;
+            privParams = desSalt;
+        } else {
+            // ✅ AES-128 CFB128 (RFC 3826) — по умолчанию
+            QByteArray salt(8, 0);
+            for (int i = 0; i < 8; ++i) {
+                salt[i] = static_cast<char>(QRandomGenerator::global()->bounded(256));
+            }
+            const QByteArray iv = buildAesIv(engineBoots, engineTime, salt);
 
-        QByteArray cipher = encryptScopedPdu(scopedPdu, privKey, iv);
-        if (cipher.isEmpty()) {
-            qWarning() << "[SnmpClient] buildV3Packet: шифрование не удалось";
-            return QByteArray();
+            QByteArray cipher = encryptScopedPdu(scopedPdu, privKey, iv);
+            if (cipher.isEmpty()) {
+                qWarning() << "[SnmpClient] buildV3Packet: AES-шифрование не удалось";
+                return QByteArray();
+            }
+            finalScopedPdu = cipher;
+            privParams = salt;
         }
-        finalScopedPdu = cipher;
-        privParams = salt;
     }
 
     // --- msgGlobalData ---
-    QByteArray msgId = encodeInteger(m_requestId++);
-//    QByteArray msgMaxSize = encodeInteger(4096);   // ✅ как в эталоне SnmpGet.exe
-    QByteArray msgMaxSize = encodeInteger(65507);
-    QByteArray flags(1, static_cast<char>(msgFlags));
+    QByteArray msgId = encodeInteger(requestId); // ✅ Используем requestId, чтобы он совпадал с PDU
+    QByteArray msgMaxSize = encodeInteger(4096);
+    QByteArray flags = encodeOctetString(QByteArray(1, static_cast<char>(msgFlags)));
     QByteArray secModel = encodeInteger(3);  // USM
     QByteArray globalData = encodeSequence(msgId + msgMaxSize + flags + secModel);
 
@@ -1024,36 +1037,29 @@ QByteArray SnmpClient::buildV3Packet(quint8 pduType, const SnmpV3User &user,
         &authPosInUsm
     );
 
-    // --- msgData ---
-    QByteArray msgData;
-    if (msgFlags & 0x02) {
-        msgData = encodeSequence(
-            encodeOctetString(usmParams) +
-            encodeOctetString(finalScopedPdu)
-        );
-    } else {
-        msgData = encodeSequence(
-            encodeOctetString(usmParams) +
-            finalScopedPdu
-        );
-    }
-
-    // --- Сборка всего сообщения ---
+    // --- Сборка всего сообщения (Message) ---
+    // ✅ СТРОГО ПО RFC 3412 и дампу SnmpGet.exe:
+    // Message ::= SEQUENCE {
+    //     msgVersion INTEGER,
+    //     msgGlobalData SEQUENCE,
+    //     msgSecurityParameters OCTET STRING,
+    //     msgData OCTET STRING
+    // }
     QByteArray wholeMsg = encodeSequence(
         encodeInteger(3) +
         globalData +
-        msgData
+        encodeOctetString(usmParams) +          // ✅ msgSecurityParameters
+        encodeOctetString(finalScopedPdu)       // ✅ msgData (всегда OCTET STRING!)
     );
 
     // --- HMAC для auth ---
     if ((msgFlags & 0x01) && authPosInUsm >= 0) {
-        QByteArray octetWrappedUsm = encodeOctetString(usmParams);
-        int usmOctetPos = wholeMsg.indexOf(octetWrappedUsm);
+        QByteArray wrappedUsm = encodeOctetString(usmParams);
+        int usmOctetPos = wholeMsg.indexOf(wrappedUsm);
         if (usmOctetPos < 0) {
             qWarning() << "[SnmpClient] buildV3Packet: USM не найден в пакете";
             return QByteArray();
         }
-
         int octetHeaderLen = 1 + encodeLength(usmParams.size()).size();
         int usmContentPos = usmOctetPos + octetHeaderLen;
         int authPos = usmContentPos + authPosInUsm;
@@ -1061,193 +1067,14 @@ QByteArray SnmpClient::buildV3Packet(quint8 pduType, const SnmpV3User &user,
         const bool useSha = (user.authProtocol.compare("SHA", Qt::CaseInsensitive) == 0);
         QCryptographicHash::Algorithm alg = useSha
             ? QCryptographicHash::Sha1 : QCryptographicHash::Md5;
-
         QByteArray mac = computeHmac(authKey, wholeMsg, alg, 64);
-
-        qDebug() << "[buildV3Packet] wholeMsg (zeros) =" << wholeMsg.toHex();
-        qDebug() << "[buildV3Packet] authPos =" << authPos
-                 << "authPosInUsm =" << authPosInUsm
-                 << "usmOctetPos =" << usmOctetPos;
-        qDebug() << "[buildV3Packet] computed HMAC (12) =" << mac.left(12).toHex();
-
         wholeMsg.replace(authPos, 12, mac.left(12));
-
-        // ✅ Самопроверка HMAC
-        QByteArray verifyPacket = wholeMsg;
-        for (int i = 0; i < 12; ++i) {
-            verifyPacket[authPos + i] = '\0';
-        }
-        QByteArray verifyMac = computeHmac(authKey, verifyPacket, alg, 64);
-        if (verifyMac.left(12) == mac.left(12)) {
-            qDebug() << "[buildV3Packet] ✅ HMAC самопроверка OK";
-        } else {
-            qWarning() << "[buildV3Packet] ❌ HMAC самопроверка FAILED";
-            qWarning() << "[buildV3Packet] verifyMac =" << verifyMac.left(12).toHex();
-            qWarning() << "[buildV3Packet] inserted  =" << mac.left(12).toHex();
-        }
     }
-
-    qDebug() << "[SnmpClient] v3 packet (hex):" << wholeMsg.toHex();
-    qDebug() << "[SnmpClient] v3 packet (size):" << wholeMsg.size();
-    qDebug() << "[SnmpClient] engineId:" << engineId.toHex()
-             << "boots:" << engineBoots << "time:" << engineTime
-             << "flags:" << QString::number(msgFlags, 16);
-    qDebug() << "[SnmpClient] authKey:" << authKey.toHex();
-    qDebug() << "[SnmpClient] privKey:" << privKey.left(16).toHex();
 
     return wholeMsg;
 }
 
-/*
-// ============================================================================
-// ✅ Сборка SNMPv3-пакета (discovery / noAuthNoPriv / authNoPriv / authPriv)
-// ============================================================================
-QByteArray SnmpClient::buildV3Packet(quint8 pduType, const SnmpV3User &user,
-                                      const QString &oid,
-                                      const QByteArray &engineId,
-                                      int engineBoots, int engineTime,
-                                      quint8 msgFlags,
-                                      const QByteArray &authKey,
-                                      const QByteArray &privKey,
-                                      int requestId)
-{
-    // --- PDU (GET / GETNEXT) ---
-    QByteArray varBindOid = encodeOid(oid);
-    QByteArray varBindValue = encodeNull();
-    QByteArray varBind = encodeSequence(varBindOid + varBindValue);
-    QByteArray varBindList = encodeSequenceOf(varBind);
 
-    QByteArray reqId = encodeInteger(requestId);
-    QByteArray errStatus = encodeInteger(0);
-    QByteArray errIndex = encodeInteger(0);
-
-    QByteArray pduContent = reqId + errStatus + errIndex + varBindList;
-    QByteArray pdu;
-    pdu.append(static_cast<char>(pduType));
-    pdu.append(encodeLength(pduContent.size()));
-    pdu.append(pduContent);
-
-    // --- scopedPDU (plaintext) ---
-    QByteArray scopedPdu = encodeSequence(
-        encodeOctetString(engineId) +   // contextEngineID
-        encodeOctetString("") +          // contextName
-        pdu
-    );
-
-    // --- Шифрование для authPriv ---
-    QByteArray finalScopedPdu = scopedPdu;
-    QByteArray privParams;
-    if (msgFlags & 0x02) {
-        QByteArray salt(8, 0);
-        for (int i = 0; i < 8; ++i) {
-            salt[i] = static_cast<char>(QRandomGenerator::global()->bounded(256));
-        }
-        const QByteArray iv = buildAesIv(engineBoots, engineTime, salt);
-
-        QByteArray cipher = encryptScopedPdu(scopedPdu, privKey, iv);
-        if (cipher.isEmpty()) {
-            qWarning() << "[SnmpClient] buildV3Packet: шифрование не удалось";
-            return QByteArray();
-        }
-        finalScopedPdu = cipher;
-        privParams = salt;
-    }
-
-    // --- msgGlobalData ---
-    QByteArray msgId = encodeInteger(m_requestId++);
-    QByteArray msgMaxSize = encodeInteger(65507);
-    QByteArray flags(1, static_cast<char>(msgFlags));
-    QByteArray secModel = encodeInteger(3);  // USM
-    QByteArray globalData = encodeSequence(msgId + msgMaxSize + flags + secModel);
-
-    // --- USM Security Parameters ---
-    QByteArray authParams;
-    if (msgFlags & 0x01) {
-        authParams = QByteArray(12, '\0');
-    }
-
-    int authPosInUsm = -1;
-    QByteArray usmParams = encodeUsmSecurityParams(
-        engineId, engineBoots, engineTime, user.username,
-        authParams, privParams,
-        &authPosInUsm   // ✅ точная позиция authParams внутри usmParams
-    );
-
-    // --- msgData ---
-    QByteArray msgData;
-    if (msgFlags & 0x02) {
-        msgData = encodeSequence(
-            encodeOctetString(usmParams) +
-            encodeOctetString(finalScopedPdu)
-        );
-    } else {
-        msgData = encodeSequence(
-            encodeOctetString(usmParams) +
-            finalScopedPdu
-        );
-    }
-
-    // --- Сборка всего сообщения ---
-    QByteArray wholeMsg = encodeSequence(
-        encodeInteger(3) +   // msgVersion = 3
-        globalData +
-        msgData
-    );
-
-    // --- HMAC для auth ---
-    if ((msgFlags & 0x01) && authPosInUsm >= 0) {
-        QByteArray octetWrappedUsm = encodeOctetString(usmParams);
-        int usmOctetPos = wholeMsg.indexOf(octetWrappedUsm);
-        if (usmOctetPos < 0) {
-            qWarning() << "[SnmpClient] buildV3Packet: USM не найден в пакете";
-            return QByteArray();
-        }
-
-        int octetHeaderLen = 1 + encodeLength(usmParams.size()).size();
-        int usmContentPos = usmOctetPos + octetHeaderLen;
-        int authPos = usmContentPos + authPosInUsm;
-
-        const bool useSha = (user.authProtocol.compare("SHA", Qt::CaseInsensitive) == 0);
-        QCryptographicHash::Algorithm alg = useSha
-            ? QCryptographicHash::Sha1 : QCryptographicHash::Md5;
-
-        QByteArray mac = computeHmac(authKey, wholeMsg, alg, 64);   // ← объявлена здесь
-
-        qDebug() << "[buildV3Packet] wholeMsg (zeros) =" << wholeMsg.toHex();
-        qDebug() << "[buildV3Packet] authPos =" << authPos
-                 << "authPosInUsm =" << authPosInUsm
-                 << "usmOctetPos =" << usmOctetPos;
-        qDebug() << "[buildV3Packet] authKey =" << authKey.toHex();
-        qDebug() << "[buildV3Packet] computed HMAC (12) =" << mac.left(12).toHex();  // ← внутри блока, mac видна
-
-        wholeMsg.replace(authPos, 12, mac.left(12));
-
-        // ✅ Самопроверка: заменяем HMAC обратно на нули и пересчитываем
-        QByteArray verifyPacket = wholeMsg;
-        for (int i = 0; i < 12; ++i) {
-            verifyPacket[authPos + i] = '\0';
-        }
-        QByteArray verifyMac = computeHmac(authKey, verifyPacket, alg, 64);
-        if (verifyMac.left(12) == mac.left(12)) {
-            qDebug() << "[buildV3Packet] ✅ HMAC самопроверка OK";
-        } else {
-            qWarning() << "[buildV3Packet] ❌ HMAC самопроверка FAILED";
-            qWarning() << "[buildV3Packet] verifyMac =" << verifyMac.left(12).toHex();
-            qWarning() << "[buildV3Packet] inserted  =" << mac.left(12).toHex();
-        }
-    }
-
-    qDebug() << "[SnmpClient] v3 packet (hex):" << wholeMsg.toHex();
-    qDebug() << "[SnmpClient] v3 packet (size):" << wholeMsg.size();
-    qDebug() << "[SnmpClient] engineId:" << engineId.toHex()
-             << "boots:" << engineBoots << "time:" << engineTime
-             << "flags:" << QString::number(msgFlags, 16);
-    qDebug() << "[SnmpClient] authKey:" << authKey.toHex();
-    qDebug() << "[SnmpClient] privKey:" << privKey.left(16).toHex();
-
-    return wholeMsg;
-}
-*/
 
 // ============================================================================
 // ✅ Парсинг SNMPv3-ответа (Response и Report), с расшифровкой authPriv
@@ -1331,9 +1158,10 @@ bool SnmpClient::parseV3Response(const QByteArray &response,
     usmStart += unLen;
 
     // authParams
+    // ✅ ИСПРАВЛЕНО: authParams — пропускаем содержимое
     if (static_cast<quint8>(response[usmStart++]) != ASN_OCTET_STRING) return false;
     int apLen = decodeLength(response, usmStart);
-    usmStart += apLen;
+    usmStart += apLen;  // ← пропускаем authParams
 
     // privParams (salt)
     if (static_cast<quint8>(response[usmStart++]) != ASN_OCTET_STRING) return false;
@@ -1352,41 +1180,47 @@ bool SnmpClient::parseV3Response(const QByteArray &response,
     }
 
     // 5. msgData SEQUENCE
-    if (static_cast<quint8>(response[offset++]) != ASN_SEQUENCE) return false;
+    // ✅ ИСПРАВЛЕНО: msgData может быть OCTET STRING (encrypted) или SEQUENCE (plaintext)
+    quint8 msgDataTag = static_cast<quint8>(response[offset++]);
     int msgDataLen = decodeLength(response, offset);
-    int msgDataEnd = offset + msgDataLen;
 
     QByteArray pduBytes;
-    quint8 firstTag = static_cast<quint8>(response[offset]);
 
     if (respFlags & 0x02) {
         // encryptedPDU — OCTET STRING
-        if (firstTag != ASN_OCTET_STRING) {
-            qWarning() << "[SnmpClient] v3: ожидается OCTET STRING (encryptedPDU)";
+        if (msgDataTag != ASN_OCTET_STRING) {
+            qWarning() << "[SnmpClient] v3: ожидается OCTET STRING (encryptedPDU), получено"
+                       << QString::number(msgDataTag, 16);
             return false;
         }
-        offset++;
-        int encLen = decodeLength(response, offset);
-        QByteArray encryptedPdu = response.mid(offset, encLen);
-        offset += encLen;
+        QByteArray encryptedPdu = response.mid(offset, msgDataLen);
+        offset += msgDataLen;
 
-        const QByteArray iv = buildAesIv(respBoots, respTime, respSalt);
-        QByteArray decrypted = decryptScopedPdu(encryptedPdu, cache.privKey, iv);
+        QByteArray decrypted;
+        if (user.privProtocol.compare("DES", Qt::CaseInsensitive) == 0) {
+            // ✅ DES-CBC
+            decrypted = decryptScopedPduDes(encryptedPdu, cache.privKey, respBoots, respSalt);
+        } else {
+            // ✅ AES-128 CFB128
+            const QByteArray iv = buildAesIv(respBoots, respTime, respSalt);
+            decrypted = decryptScopedPdu(encryptedPdu, cache.privKey, iv);
+        }
+
         if (decrypted.isEmpty()) {
             qWarning() << "[SnmpClient] v3: не удалось расшифровать ответ";
             return false;
         }
         pduBytes = decrypted;
-    } else {
-        // plaintext scopedPDU
-        if (firstTag != ASN_SEQUENCE) {
-            qWarning() << "[SnmpClient] v3: ожидается SEQUENCE (scopedPDU)";
+    }
+    else {
+        // plaintext scopedPDU — SEQUENCE
+        if (msgDataTag != ASN_SEQUENCE) {
+            qWarning() << "[SnmpClient] v3: ожидается SEQUENCE (scopedPDU), получено"
+                       << QString::number(msgDataTag, 16);
             return false;
         }
-        offset++;
-        int scopedLen = decodeLength(response, offset);
-        pduBytes = response.mid(offset, scopedLen);
-        offset += scopedLen;
+        pduBytes = response.mid(offset, msgDataLen);
+        offset += msgDataLen;
     }
 
     // 6. Парсим scopedPDU
@@ -1484,61 +1318,82 @@ bool SnmpClient::parseV3Response(const QByteArray &response,
 // ============================================================================
 // ✅ SNMPv3 GET (noAuthNoPriv / authNoPriv / authPriv)
 //    С автоматическим повтором после Report PDU (time sync)
+//    Поддержка DES-CBC и AES-128 CFB128
 // ============================================================================
 bool SnmpClient::getV3(const QString &ip, int port, const SnmpV3User &user,
                         const QString &oid, QVariant &result, int timeoutMs)
 {
-    // 1. Discovery / ручной engineID
-    if (!m_engineCache.contains(ip) || m_engineCache[ip].engineId.isEmpty()) {
+    // 1. Инициализация кэша Engine (engineId, boots, time)
+    if (!m_engineCache.contains(ip) || m_engineCache[ip].engineId.isEmpty() ||
+        (m_engineCache[ip].engineTime == 0 && !user.engineId.isEmpty())) {
         EngineCache cache;
+
         if (!user.engineId.isEmpty()) {
+            // ✅ Engine ID задан вручную — используем его
             cache.engineId = user.engineId;
-            cache.engineBoots = 0;
-            cache.engineTime = 0;
+            cache.engineBoots = (user.engineBoots >= 0) ? user.engineBoots : 0;
+            cache.engineTime = (user.engineTime >= 0) ? user.engineTime : 0;
             cache.lastUpdateMs = QDateTime::currentMSecsSinceEpoch();
             cache.keysValid = false;
-            qDebug() << "[SnmpClient] SNMPv3: engineID задан вручную"
-                     << cache.engineId.toHex();
+
+            // ✅ Если boots/time = 0, делаем discovery для синхронизации времени
+            // BOREAS-3 отбрасывает пакеты с time=0, поэтому нужно получить актуальное
+            if (cache.engineBoots == 0 && cache.engineTime == 0) {
+                qDebug() << "[SnmpClient] boots/time = 0, выполняю discovery для синхронизации времени";
+                if (!discoverEngine(ip, port, user, cache, timeoutMs)) {
+                    qWarning() << "[SnmpClient] Discovery не удался, продолжаем с boots=0 (может не сработать)";
+                }
+            }
         } else {
+            // ✅ Engine ID не задан — полный discovery
             if (!discoverEngine(ip, port, user, cache, timeoutMs)) return false;
         }
         m_engineCache[ip] = cache;
     }
+
     EngineCache &cache = m_engineCache[ip];
 
-    // 2. Локализация ключей
+    // 2. Локализация ключей (если ещё не вычислены)
     if (!cache.keysValid && user.securityLevel >= 1) {
         cache.authKey = localizeKey(user.authPassword, cache.engineId, user.authProtocol);
         if (user.securityLevel >= 2) {
+            // Для DES и AES используем первые 16 байт локализованного ключа
+            // (DES возьмёт left(8) для ключа + mid(8,8) для pre-IV)
             cache.privKey = localizeKey(user.privPassword, cache.engineId, user.authProtocol);
         }
         cache.keysValid = true;
+        qDebug() << "[SnmpClient] Ключи локализованы: authKey =" << cache.authKey.toHex()
+                 << "privKey =" << cache.privKey.toHex();
     }
 
-    // 3. Флаги
-    quint8 msgFlags = 0x04;
-    if (user.securityLevel >= 1) msgFlags |= 0x01;
-    if (user.securityLevel >= 2) msgFlags |= 0x02;
+    // 3. Формирование msgFlags
+    quint8 msgFlags = 0x04;  // reportable
+    if (user.securityLevel >= 1) msgFlags |= 0x01;  // auth
+    if (user.securityLevel >= 2) msgFlags |= 0x02;  // priv
 
-    // 4. Сборка и отправка
+    // 4. Сборка пакета
     QByteArray packet = buildV3Packet(
         SNMP_PDU_GET, user, oid,
         cache.engineId, cache.engineBoots, cache.engineTime,
         msgFlags, cache.authKey, cache.privKey,
         m_requestId++
     );
+
     if (packet.isEmpty()) {
         m_lastError = "SNMPv3 GET: build error";
+        qWarning() << "[SnmpClient]" << m_lastError;
         return false;
     }
 
+    // 5. Отправка пакета
     QByteArray response;
     if (!sendAndWait(ip, port, packet, response, timeoutMs)) {
         m_lastError = "SNMPv3 GET: timeout";
+        qWarning() << "[SnmpClient]" << m_lastError;
         return false;
     }
 
-    // 5. Парсинг
+    // 6. Парсинг ответа
     QString respOid;
     QVariant respValue;
     int errStatus = 0;
@@ -1546,10 +1401,13 @@ bool SnmpClient::getV3(const QString &ip, int port, const SnmpV3User &user,
 
     if (!parseV3Response(response, user, cache, respOid, respValue, errStatus, &isReport)) {
         m_lastError = "SNMPv3 GET: parse error";
+        qWarning() << "[SnmpClient]" << m_lastError;
         return false;
     }
 
-    // ✅ 6. Report PDU — повторяем запрос с обновлённым временем
+    // 7. Обработка Report PDU (time synchronization)
+    //    Если агент вернул Report PDU, значит boots/time устарели.
+    //    Повторяем запрос с обновлёнными значениями из кэша.
     if (isReport) {
         qDebug() << "[SnmpClient] v3: Report PDU, повтор с boots ="
                  << cache.engineBoots << "time =" << cache.engineTime;
@@ -1559,19 +1417,26 @@ bool SnmpClient::getV3(const QString &ip, int port, const SnmpV3User &user,
         if (++reportRetry > 1) {
             reportRetry = 0;
             m_lastError = "SNMPv3 GET: Report PDU после повтора";
+            qWarning() << "[SnmpClient]" << m_lastError;
             return false;
         }
+
+        // Сбрасываем валидность ключей, если изменился engineId
+        cache.keysValid = false;
 
         bool ok = getV3(ip, port, user, oid, result, timeoutMs);
         reportRetry = 0;
         return ok;
     }
 
+    // 8. Проверка errorStatus
     if (errStatus != 0) {
         m_lastError = QString("SNMPv3 errorStatus = %1").arg(errStatus);
+        qWarning() << "[SnmpClient]" << m_lastError;
         return false;
     }
 
+    // 9. Успех
     result = respValue;
     m_lastError.clear();
     return true;
@@ -1660,28 +1525,43 @@ bool SnmpClient::parseV3MultiResponse(const QByteArray &response,
         cache.lastUpdateMs = QDateTime::currentMSecsSinceEpoch();
     }
 
-    if (static_cast<quint8>(response[offset++]) != ASN_SEQUENCE) return false;
+    // ✅ Читаем тег msgData (OCTET STRING для encrypted или SEQUENCE для plaintext)
+    quint8 msgDataTag = static_cast<quint8>(response[offset++]);
     int msgDataLen = decodeLength(response, offset);
-    int msgDataEnd = offset + msgDataLen;
 
     QByteArray pduBytes;
     if (respFlags & 0x02) {
-        if (static_cast<quint8>(response[offset++]) != ASN_OCTET_STRING) return false;
-        int encLen = decodeLength(response, offset);
-        QByteArray encrypted = response.mid(offset, encLen);
-        offset += encLen;
+        // encryptedPDU — OCTET STRING
+        if (msgDataTag != ASN_OCTET_STRING) {
+            qWarning() << "[SnmpClient] v3 multi: ожидается OCTET STRING (encryptedPDU), получено"
+                       << QString::number(msgDataTag, 16);
+            return false;
+        }
+        QByteArray encrypted = response.mid(offset, msgDataLen);
+        offset += msgDataLen;
 
-        const QByteArray iv = buildAesIv(respBoots, respTime, respSalt);
-        pduBytes = decryptScopedPdu(encrypted, cache.privKey, iv);
-        if (pduBytes.isEmpty()) {
+        QByteArray decrypted;
+        if (user.privProtocol.compare("DES", Qt::CaseInsensitive) == 0) {
+            decrypted = decryptScopedPduDes(encrypted, cache.privKey, respBoots, respSalt);
+        } else {
+            const QByteArray iv = buildAesIv(respBoots, respTime, respSalt);
+            decrypted = decryptScopedPdu(encrypted, cache.privKey, iv);
+        }
+
+        if (decrypted.isEmpty()) {
             qWarning() << "[SnmpClient] v3 multi: расшифровка не удалась";
             return false;
         }
+        pduBytes = decrypted;
     } else {
-        if (static_cast<quint8>(response[offset++]) != ASN_SEQUENCE) return false;
-        int scopedLen = decodeLength(response, offset);
-        pduBytes = response.mid(offset, scopedLen);
-        offset += scopedLen;
+        // plaintext scopedPDU — SEQUENCE
+        if (msgDataTag != ASN_SEQUENCE) {
+            qWarning() << "[SnmpClient] v3 multi: ожидается SEQUENCE (scopedPDU), получено"
+                       << QString::number(msgDataTag, 16);
+            return false;
+        }
+        pduBytes = response.mid(offset, msgDataLen);
+        offset += msgDataLen;
     }
 
     int pOffset = 0;
@@ -1780,15 +1660,19 @@ bool SnmpClient::getMultiV3(const QString &ip, int port, const SnmpV3User &user,
         return false;
     }
 
+    // 1. Инициализация кэша
     if (!m_engineCache.contains(ip) || m_engineCache[ip].engineId.isEmpty()) {
         EngineCache cache;
+
         if (!user.engineId.isEmpty()) {
             cache.engineId = user.engineId;
-            cache.engineBoots = 0;
-            cache.engineTime = 0;
+            cache.engineBoots = 0;  // ✅ Начинаем с 0, как в SnmpGet.exe
+            cache.engineTime = 0;   // ✅ Начинаем с 0, как в SnmpGet.exe
             cache.lastUpdateMs = QDateTime::currentMSecsSinceEpoch();
             cache.keysValid = false;
+            // ✅ НЕ вызываем discoverEngine — BOREAS-3 не отвечает на discovery
         } else {
+            // Если engineId не задан, пытаемся discovery (для других устройств)
             if (!discoverEngine(ip, port, user, cache, timeoutMs)) return false;
         }
         m_engineCache[ip] = cache;
@@ -1813,7 +1697,8 @@ bool SnmpClient::getMultiV3(const QString &ip, int port, const SnmpV3User &user,
         varBindListContent.append(vb);
     }
 
-    QByteArray reqId = encodeInteger(m_requestId++);
+    int reqIdVal = m_requestId++;
+    QByteArray reqId = encodeInteger(reqIdVal);
     QByteArray errStatus = encodeInteger(0);
     QByteArray errIndex = encodeInteger(0);
     QByteArray pduContent = reqId + errStatus + errIndex
@@ -1832,22 +1717,35 @@ bool SnmpClient::getMultiV3(const QString &ip, int port, const SnmpV3User &user,
     QByteArray finalScopedPdu = scopedPdu;
     QByteArray privParams;
     if (msgFlags & 0x02) {
-        QByteArray salt(8, 0);
-        for (int i = 0; i < 8; ++i)
-            salt[i] = static_cast<char>(QRandomGenerator::global()->bounded(256));
-        const QByteArray iv = buildAesIv(cache.engineBoots, cache.engineTime, salt);
-        QByteArray cipher = encryptScopedPdu(scopedPdu, cache.privKey, iv);
-        if (cipher.isEmpty()) {
-            m_lastError = "SNMPv3 GETMULTI: ошибка шифрования";
-            return false;
+        if (user.privProtocol.compare("DES", Qt::CaseInsensitive) == 0) {
+            // ✅ DES-CBC
+            QByteArray desSalt;
+            QByteArray cipher = encryptScopedPduDes(scopedPdu, cache.privKey, cache.engineBoots, desSalt);
+            if (cipher.isEmpty()) {
+                m_lastError = "SNMPv3 GETMULTI: DES-шифрование не удалось";
+                return false;
+            }
+            finalScopedPdu = cipher;
+            privParams = desSalt;
+        } else {
+            // ✅ AES-128 CFB128
+            QByteArray salt(8, 0);
+            for (int i = 0; i < 8; ++i)
+                salt[i] = static_cast<char>(QRandomGenerator::global()->bounded(256));
+            const QByteArray iv = buildAesIv(cache.engineBoots, cache.engineTime, salt);
+            QByteArray cipher = encryptScopedPdu(scopedPdu, cache.privKey, iv);
+            if (cipher.isEmpty()) {
+                m_lastError = "SNMPv3 GETMULTI: AES-шифрование не удалось";
+                return false;
+            }
+            finalScopedPdu = cipher;
+            privParams = salt;
         }
-        finalScopedPdu = cipher;
-        privParams = salt;
     }
 
-    QByteArray msgId = encodeInteger(m_requestId++);
+    QByteArray msgId = encodeInteger(reqIdVal);  // ✅ Используем тот же ID
     QByteArray msgMaxSize = encodeInteger(4096);
-    QByteArray flags(1, static_cast<char>(msgFlags));
+    QByteArray flags = encodeOctetString(QByteArray(1, static_cast<char>(msgFlags)));  // ✅ Правильное кодирование
     QByteArray secModel = encodeInteger(3);
     QByteArray globalData = encodeSequence(msgId + msgMaxSize + flags + secModel);
 
@@ -1878,14 +1776,30 @@ bool SnmpClient::getMultiV3(const QString &ip, int port, const SnmpV3User &user,
     );
 
     if ((msgFlags & 0x01) && authPosInUsm >= 0) {
-        QByteArray octetWrappedUsm = encodeOctetString(usmParams);
-        int usmOctetPos = wholeMsg.indexOf(octetWrappedUsm);
-        if (usmOctetPos < 0) {
-            m_lastError = "SNMPv3 GETMULTI: USM не найден в пакете";
-            return false;
-        }
-        int octetHeaderLen = 1 + encodeLength(usmParams.size()).size();
-        int usmContentPos = usmOctetPos + octetHeaderLen;
+        // ✅ ИСПРАВЛЕНО: Вычисляем позицию USM напрямую, без indexOf
+        // Структура: SEQUENCE { version, globalData, msgData }
+        // msgData = SEQUENCE { OCTET STRING (usmParams), ... }
+
+        int offset = 0;
+        // Внешний SEQUENCE
+        offset++; // 0x30
+        offset += decodeLength(wholeMsg, offset) > 0 ? encodeLength(decodeLength(wholeMsg, offset)).size() : 0;
+        // version (INTEGER)
+        offset++; // 0x02
+        int verLen = decodeLength(wholeMsg, offset);
+        offset += encodeLength(verLen).size() + verLen;
+        // globalData (SEQUENCE)
+        offset++; // 0x30
+        int globalLen = decodeLength(wholeMsg, offset);
+        offset += encodeLength(globalLen).size() + globalLen;
+        // msgData (SEQUENCE)
+        offset++; // 0x30
+        offset += decodeLength(wholeMsg, offset) > 0 ? encodeLength(decodeLength(wholeMsg, offset)).size() : 0;
+        // OCTET STRING (usmParams)
+        offset++; // 0x04
+        int usmOctetLen = decodeLength(wholeMsg, offset);
+        offset += encodeLength(usmOctetLen).size();
+        int usmContentPos = offset;
         int authPos = usmContentPos + authPosInUsm;
 
         const bool useSha = (user.authProtocol.compare("SHA", Qt::CaseInsensitive) == 0);
@@ -2018,186 +1932,354 @@ QByteArray SnmpClient::decryptScopedPdu(const QByteArray &cipher,
 }
 
 // ============================================================================
-// ✅ Отладочная проверка HMAC для готового v3-пакета
-//
-// Алгоритм:
-//   1. Разобрать пакет до USM-секции.
-//   2. Найти authParams (12 байт).
-//   3. Заменить authParams на 12 нулей.
-//   4. Пересчитать HMAC от пакета с нулями.
-//   5. Сравнить первые 12 байт HMAC с оригинальными authParams.
+// ✅ DES-CBC для SNMPv3 (RFC 3414, раздел 8.1.1)
 // ============================================================================
-bool SnmpClient::debugVerifyHmac(const QByteArray &packet,
-                                  const QByteArray &authKey,
-                                  const QString &authProtocol)
+
+QByteArray SnmpClient::buildDesSalt(int engineBoots)
 {
-    if (packet.size() < 20) {
-        qWarning() << "[HmacCheck] Пакет слишком короткий:" << packet.size();
-        return false;
+    // Salt = engineBoots (4 байта, big-endian) + local random (4 байта)
+    QByteArray salt(8, 0);
+    salt[0] = static_cast<char>((engineBoots >> 24) & 0xFF);
+    salt[1] = static_cast<char>((engineBoots >> 16) & 0xFF);
+    salt[2] = static_cast<char>((engineBoots >> 8)  & 0xFF);
+    salt[3] = static_cast<char>( engineBoots        & 0xFF);
+
+    for (int i = 4; i < 8; ++i) {
+        salt[i] = static_cast<char>(QRandomGenerator::global()->bounded(256));
     }
-
-    qDebug() << "[HmacCheck] ===== Начало проверки HMAC =====";
-    qDebug() << "[HmacCheck] packet size =" << packet.size();
-    qDebug() << "[HmacCheck] packet hex =" << packet.toHex();
-    qDebug() << "[HmacCheck] authKey =" << authKey.toHex();
-    qDebug() << "[HmacCheck] authProtocol =" << authProtocol;
-
-    int offset = 0;
-
-    // 1. Внешний SEQUENCE
-    if (static_cast<quint8>(packet[offset++]) != ASN_SEQUENCE) {
-        qWarning() << "[HmacCheck] Ожидается внешний SEQUENCE";
-        return false;
-    }
-    decodeLength(packet, offset);
-
-    // 2. msgVersion
-    if (static_cast<quint8>(packet[offset++]) != ASN_INTEGER) {
-        qWarning() << "[HmacCheck] Ожидается INTEGER (msgVersion)";
-        return false;
-    }
-    int verLen = decodeLength(packet, offset);
-    int msgVersion = decodeInteger(packet, offset, verLen);
-    qDebug() << "[HmacCheck] msgVersion =" << msgVersion;
-
-    // 3. msgGlobalData — пропускаем
-    if (static_cast<quint8>(packet[offset++]) != ASN_SEQUENCE) {
-        qWarning() << "[HmacCheck] Ожидается SEQUENCE (msgGlobalData)";
-        return false;
-    }
-    int globalLen = decodeLength(packet, offset);
-    offset += globalLen;
-
-    // 3.5. msgData SEQUENCE — входим
-    if (static_cast<quint8>(packet[offset++]) != ASN_SEQUENCE) {
-        qWarning() << "[HmacCheck] Ожидается SEQUENCE (msgData)";
-        return false;
-    }
-    decodeLength(packet, offset);
-
-    // 4. msgSecurityParameters OCTET STRING
-    if (static_cast<quint8>(packet[offset++]) != ASN_OCTET_STRING) {
-        qWarning() << "[HmacCheck] Ожидается OCTET STRING (USM)";
-        return false;
-    }
-    int usmOctetLen = decodeLength(packet, offset);
-    int usmStart = offset;                // начало содержимого OCTET STRING
-    int usmEnd = usmStart + usmOctetLen;
-
-    qDebug() << "[HmacCheck] USM OCTET STRING: start =" << usmStart
-             << "len =" << usmOctetLen << "end =" << usmEnd;
-
-    // 5. Внутри — SEQUENCE
-    int usmPos = usmStart;
-    if (static_cast<quint8>(packet[usmPos++]) != ASN_SEQUENCE) {
-        qWarning() << "[HmacCheck] Ожидается SEQUENCE (USM)";
-        return false;
-    }
-    int usmSeqLen = decodeLength(packet, usmPos);
-    Q_UNUSED(usmSeqLen);
-
-    // 6. engineID
-    if (static_cast<quint8>(packet[usmPos++]) != ASN_OCTET_STRING) {
-        qWarning() << "[HmacCheck] Ожидается OCTET STRING (engineID)";
-        return false;
-    }
-    int eidLen = decodeLength(packet, usmPos);
-    QByteArray engineId = packet.mid(usmPos, eidLen);
-    usmPos += eidLen;
-    qDebug() << "[HmacCheck] engineID =" << engineId.toHex();
-
-    // 7. engineBoots
-    if (static_cast<quint8>(packet[usmPos++]) != ASN_INTEGER) {
-        qWarning() << "[HmacCheck] Ожидается INTEGER (engineBoots)";
-        return false;
-    }
-    int bootsLen = decodeLength(packet, usmPos);
-    int engineBoots = decodeInteger(packet, usmPos, bootsLen);
-    qDebug() << "[HmacCheck] engineBoots =" << engineBoots;
-
-    // 8. engineTime
-    if (static_cast<quint8>(packet[usmPos++]) != ASN_INTEGER) {
-        qWarning() << "[HmacCheck] Ожидается INTEGER (engineTime)";
-        return false;
-    }
-    int timeLen = decodeLength(packet, usmPos);
-    int engineTime = decodeInteger(packet, usmPos, timeLen);
-    qDebug() << "[HmacCheck] engineTime =" << engineTime;
-
-    // 9. userName
-    if (static_cast<quint8>(packet[usmPos++]) != ASN_OCTET_STRING) {
-        qWarning() << "[HmacCheck] Ожидается OCTET STRING (userName)";
-        return false;
-    }
-    int unLen = decodeLength(packet, usmPos);
-    QByteArray userName = packet.mid(usmPos, unLen);
-    usmPos += unLen;
-    qDebug() << "[HmacCheck] userName =" << QString::fromUtf8(userName);
-
-    // 10. authParams — запоминаем позицию и содержимое
-    if (static_cast<quint8>(packet[usmPos++]) != ASN_OCTET_STRING) {
-        qWarning() << "[HmacCheck] Ожидается OCTET STRING (authParams)";
-        return false;
-    }
-    int authLen = decodeLength(packet, usmPos);
-    int authContentPos = usmPos;          // позиция содержимого authParams
-    QByteArray originalAuth = packet.mid(authContentPos, authLen);
-    qDebug() << "[HmacCheck] authParams pos =" << authContentPos
-             << "len =" << authLen
-             << "value =" << originalAuth.toHex();
-
-    if (authLen != 12) {
-        qWarning() << "[HmacCheck] authParams длина" << authLen
-                   << ", ожидалось 12 (HMAC-SHA1-96 / HMAC-MD5-96)";
-    }
-
-    // 11. privParams (salt) — для информации
-    usmPos += authLen;
-    if (static_cast<quint8>(packet[usmPos++]) != ASN_OCTET_STRING) {
-        qWarning() << "[HmacCheck] Ожидается OCTET STRING (privParams)";
-        return false;
-    }
-    int privLen = decodeLength(packet, usmPos);
-    QByteArray privParams = packet.mid(usmPos, privLen);
-    usmPos += privLen;
-    qDebug() << "[HmacCheck] privParams (salt) =" << privParams.toHex();
-
-    // 12. Проверяем, что после USM идёт msgData
-    if (usmPos != usmEnd) {
-        qWarning() << "[HmacCheck] USM не закончился на ожидаемой позиции:"
-                   << "usmPos =" << usmPos << "usmEnd =" << usmEnd;
-    }
-
-    // ========================================================================
-    // ✅ КЛЮЧЕВОЙ ШАГ: заменяем authParams на 12 нулей и пересчитываем HMAC
-    // ========================================================================
-    QByteArray packetWithZeros = packet;
-    for (int i = 0; i < authLen; ++i) {
-        packetWithZeros[authContentPos + i] = '\0';
-    }
-
-    qDebug() << "[HmacCheck] packet (zeros) =" << packetWithZeros.toHex();
-
-    const bool useSha = (authProtocol.compare("SHA", Qt::CaseInsensitive) == 0);
-    QCryptographicHash::Algorithm alg = useSha
-        ? QCryptographicHash::Sha1 : QCryptographicHash::Md5;
-
-    QByteArray computedMac = computeHmac(authKey, packetWithZeros, alg, 64);
-    QByteArray truncatedMac = computedMac.left(12);
-
-    qDebug() << "[HmacCheck] computed HMAC (full) =" << computedMac.toHex();
-    qDebug() << "[HmacCheck] computed HMAC (12)   =" << truncatedMac.toHex();
-    qDebug() << "[HmacCheck] original authParams   =" << originalAuth.toHex();
-
-    if (truncatedMac == originalAuth) {
-        qDebug() << "[HmacCheck] ✅ HMAC ВЕРНЫЙ";
-        qDebug() << "[HmacCheck] ===== Конец проверки =====";
-        return true;
-    } else {
-        qWarning() << "[HmacCheck] ❌ HMAC НЕВЕРНЫЙ";
-        qWarning() << "[HmacCheck] Ожидалось:" << truncatedMac.toHex();
-        qWarning() << "[HmacCheck] В пакете :" << originalAuth.toHex();
-        qWarning() << "[HmacCheck] ===== Конец проверки =====";
-        return false;
-    }
+    return salt;
 }
+
+
+// ============================================================================
+// ✅ Минимальная реализация DES-CBC для SNMPv3 (RFC 3414)
+//    Основана на стандарте FIPS 46-3
+// ============================================================================
+namespace {
+
+// DES-таблицы (стандартные, из FIPS 46-3)
+static const quint8 IP_TABLE[64] = {
+    58,50,42,34,26,18,10, 2,60,52,44,36,28,20,12, 4,
+    62,54,46,38,30,22,14, 6,64,56,48,40,32,24,16, 8,
+    57,49,41,33,25,17, 9, 1,59,51,43,35,27,19,11, 3,
+    61,53,45,37,29,21,13, 5,63,55,47,39,31,23,15, 7
+};
+
+static const quint8 FP_TABLE[64] = {
+    40, 8,48,16,56,24,64,32,39, 7,47,15,55,23,63,31,
+    38, 6,46,14,54,22,62,30,37, 5,45,13,53,21,61,29,
+    36, 4,44,12,52,20,60,28,35, 3,43,11,51,19,59,27,
+    34, 2,42,10,50,18,58,26,33, 1,41, 9,49,17,57,25
+};
+
+static const quint8 E_TABLE[48] = {
+    32, 1, 2, 3, 4, 5, 4, 5, 6, 7, 8, 9,
+     8, 9,10,11,12,13,12,13,14,15,16,17,
+    16,17,18,19,20,21,20,21,22,23,24,25,
+    24,25,26,27,28,29,28,29,30,31,32, 1
+};
+
+static const quint8 P_TABLE[32] = {
+    16, 7,20,21,29,12,28,17, 1,15,23,26, 5,18,31,10,
+     2, 8,24,14,32,27, 3, 9,19,13,30, 6,22,11, 4,25
+};
+
+static const quint8 PC1_TABLE[56] = {
+    57,49,41,33,25,17, 9, 1,58,50,42,34,26,18,
+    10, 2,59,51,43,35,27,19,11, 3,60,52,44,36,
+    63,55,47,39,31,23,15, 7,62,54,46,38,30,22,
+    14, 6,61,53,45,37,29,21,13, 5,28,20,12, 4
+};
+
+static const quint8 PC2_TABLE[48] = {
+    14,17,11,24, 1, 5, 3,28,15, 6,21,10,
+    23,19,12, 4,26, 8,16, 7,27,20,13, 2,
+    41,52,31,37,47,55,30,40,51,45,33,48,
+    44,49,39,56,34,53,46,42,50,36,29,32
+};
+
+static const quint8 SHIFT_TABLE[16] = {1,1,2,2,2,2,2,2,1,2,2,2,2,2,2,1};
+
+static const quint8 S_BOXES[8][64] = {
+    {14, 4,13, 1, 2,15,11, 8, 3,10, 6,12, 5, 9, 0, 7,
+      0,15, 7, 4,14, 2,13, 1,10, 6,12,11, 9, 5, 3, 8,
+      4, 1,14, 8,13, 6, 2,11,15,12, 9, 7, 3,10, 5, 0,
+     15,12, 8, 2, 4, 9, 1, 7, 5,11, 3,14,10, 0, 6,13},
+    {15, 1, 8,14, 6,11, 3, 4, 9, 7, 2,13,12, 0, 5,10,
+      3,13, 4, 7,15, 2, 8,14,12, 0, 1,10, 6, 9,11, 5,
+      0,14, 7,11,10, 4,13, 1, 5, 8,12, 6, 9, 3, 2,15,
+     13, 8,10, 1, 3,15, 4, 2,11, 6, 7,12, 0, 5,14, 9},
+    {10, 0, 9,14, 6, 3,15, 5, 1,13,12, 7,11, 4, 2, 8,
+     13, 7, 0, 9, 3, 4, 6,10, 2, 8, 5,14,12,11,15, 1,
+     13, 6, 4, 9, 8,15, 3, 0,11, 1, 2,12, 5,10,14, 7,
+      1,10,13, 0, 6, 9, 8, 7, 4,15,14, 3,11, 5, 2,12},
+    { 7,13,14, 3, 0, 6, 9,10, 1, 2, 8, 5,11,12, 4,15,
+     13, 8,11, 5, 6,15, 0, 3, 4, 7, 2,12, 1,10,14, 9,
+     10, 6, 9, 0,12,11, 7,13,15, 1, 3,14, 5, 2, 8, 4,
+      3,15, 0, 6,10, 1,13, 8, 9, 4, 5,11,12, 7, 2,14},
+    { 2,12, 4, 1, 7,10,11, 6, 8, 5, 3,15,13, 0,14, 9,
+     14,11, 2,12, 4, 7,13, 1, 5, 0,15,10, 3, 9, 8, 6,
+      4, 2, 1,11,10,13, 7, 8,15, 9,12, 5, 6, 3, 0,14,
+     11, 8,12, 7, 1,14, 2,13, 6,15, 0, 9,10, 4, 5, 3},
+    {12, 1,10,15, 9, 2, 6, 8, 0,13, 3, 4,14, 7, 5,11,
+     10,15, 4, 2, 7,12, 9, 5, 6, 1,13,14, 0,11, 3, 8,
+      9,14,15, 5, 2, 8,12, 3, 7, 0, 4,10, 1,13,11, 6,
+      4, 3, 2,12, 9, 5,15,10,11,14, 1, 7, 6, 0, 8,13},
+    { 4,11, 2,14,15, 0, 8,13, 3,12, 9, 7, 5,10, 6, 1,
+     13, 0,11, 7, 4, 9, 1,10,14, 3, 5,12, 2,15, 8, 6,
+      1, 4,11,13,12, 3, 7,14,10,15, 6, 8, 0, 5, 9, 2,
+      6,11,13, 8, 1, 4,10, 7, 9, 5, 0,15,14, 2, 3,12},
+    {13, 2, 8, 4, 6,15,11, 1,10, 9, 3,14, 5, 0,12, 7,
+      1,15,13, 8,10, 3, 7, 4,12, 5, 6,11, 0,14, 9, 2,
+      7,11, 4, 1, 9,12,14, 2, 0, 6,10,13,15, 3, 5, 8,
+      2, 1,14, 7, 4,10, 8,13,15,12, 9, 0, 3, 5, 6,11}
+};
+
+// Извлечение бита из массива байт (1-индексация, как в стандарте)
+inline int getBit(const QByteArray &data, int bit) {
+    int byteIdx = (bit - 1) / 8;
+    int bitIdx  = 7 - ((bit - 1) % 8);
+    if (byteIdx >= data.size()) return 0;
+    return (static_cast<quint8>(data[byteIdx]) >> bitIdx) & 1;
+}
+
+// Установка бита в массиве байт
+inline void setBit(QByteArray &data, int bit, int value) {
+    int byteIdx = (bit - 1) / 8;
+    int bitIdx  = 7 - ((bit - 1) % 8);
+    if (byteIdx >= data.size()) return;
+    quint8 b = static_cast<quint8>(data[byteIdx]);
+    if (value) b |= (1 << bitIdx);
+    else       b &= ~(1 << bitIdx);
+    data[byteIdx] = static_cast<char>(b);
+}
+
+// Применение перестановочной таблицы
+QByteArray permute(const QByteArray &input, const quint8 *table, int outBits) {
+    QByteArray output((outBits + 7) / 8, '\0');
+    for (int i = 0; i < outBits; ++i) {
+        setBit(output, i + 1, getBit(input, table[i]));
+    }
+    return output;
+}
+
+// Левый циклический сдвиг 28-битного значения
+quint32 leftShift28(quint32 val, int shifts) {
+    val &= 0x0FFFFFFF;
+    for (int i = 0; i < shifts; ++i) {
+        int top = (val >> 27) & 1;
+        val = ((val << 1) & 0x0FFFFFFF) | top;
+    }
+    return val;
+}
+
+// Генерация 16 подключей DES
+QVector<QByteArray> desKeySchedule(const QByteArray &key8) {
+    QVector<QByteArray> subkeys(16);
+
+    // Применяем PC1 к 64-битному ключу → 56 бит
+    QByteArray key56 = permute(key8, PC1_TABLE, 56);
+
+    // Разделяем на C и D (по 28 бит)
+    quint32 C = 0, D = 0;
+    for (int i = 0; i < 28; ++i) {
+        if (getBit(key56, i + 1)) C |= (1 << (27 - i));
+        if (getBit(key56, i + 29)) D |= (1 << (27 - i));
+    }
+
+    // Генерируем 16 подключей
+    for (int round = 0; round < 16; ++round) {
+        C = leftShift28(C, SHIFT_TABLE[round]);
+        D = leftShift28(D, SHIFT_TABLE[round]);
+
+        // Объединяем C и D обратно в 56 бит
+        QByteArray cd56(7, '\0');
+        for (int i = 0; i < 28; ++i) {
+            setBit(cd56, i + 1, (C >> (27 - i)) & 1);
+            setBit(cd56, i + 29, (D >> (27 - i)) & 1);
+        }
+
+        // Применяем PC2 → 48 бит
+        subkeys[round] = permute(cd56, PC2_TABLE, 48);
+    }
+
+    return subkeys;
+}
+
+// DES F-функция
+QByteArray desF(const QByteArray &R, const QByteArray &subkey) {
+    // 1. Расширение E: 32 → 48 бит
+    QByteArray expanded = permute(R, E_TABLE, 48);
+
+    // 2. XOR с подключом
+    for (int i = 0; i < 6; ++i) {
+        expanded[i] = static_cast<char>(
+            static_cast<quint8>(expanded[i]) ^ static_cast<quint8>(subkey[i])
+        );
+    }
+
+    // 3. S-boxes: 48 → 32 бит
+    QByteArray sboxOut(4, '\0');
+    for (int i = 0; i < 8; ++i) {
+        // Извлекаем 6 бит
+        int bits[6];
+        for (int j = 0; j < 6; ++j) {
+            bits[j] = getBit(expanded, i * 6 + j + 1);
+        }
+        int row = (bits[0] << 1) | bits[5];
+        int col = (bits[1] << 3) | (bits[2] << 2) | (bits[3] << 1) | bits[4];
+        int val = S_BOXES[i][row * 16 + col];
+
+        // Записываем 4 бита результата
+        for (int j = 0; j < 4; ++j) {
+            setBit(sboxOut, i * 4 + j + 1, (val >> (3 - j)) & 1);
+        }
+    }
+
+    // 4. Перестановка P
+    return permute(sboxOut, P_TABLE, 32);
+}
+
+// DES: шифрование/дешифрование одного блока (8 байт)
+QByteArray desProcessBlock(const QByteArray &block, const QVector<QByteArray> &subkeys, bool decrypt) {
+    // 1. Начальная перестановка IP
+    QByteArray data = permute(block, IP_TABLE, 64);
+
+    // Разделяем на L и R (по 32 бита)
+    QByteArray L = data.left(4);
+    QByteArray R = data.mid(4, 4);
+
+    // 2. 16 раундов Feistel
+    for (int round = 0; round < 16; ++round) {
+        int keyIdx = decrypt ? (15 - round) : round;
+        QByteArray fOut = desF(R, subkeys[keyIdx]);
+
+        // newR = L XOR f(R, K)
+        QByteArray newR(4, '\0');
+        for (int i = 0; i < 4; ++i) {
+            newR[i] = static_cast<char>(
+                static_cast<quint8>(L[i]) ^ static_cast<quint8>(fOut[i])
+            );
+        }
+
+        L = R;
+        R = newR;
+    }
+
+    // 3. Финальная перестановка: R + L (обратный порядок!)
+    QByteArray preOutput = R + L;
+    return permute(preOutput, FP_TABLE, 64);
+}
+
+} // anonymous namespace
+
+QByteArray SnmpClient::encryptScopedPduDes(const QByteArray &plain,
+                                            const QByteArray &privKey,
+                                            int engineBoots,
+                                            QByteArray &salt)
+{
+    if (privKey.size() < 16) {
+        qWarning() << "[SnmpClient] encryptScopedPduDes: privKey короче 16 байт";
+        return QByteArray();
+    }
+
+    QByteArray desKey = privKey.left(8);
+    QByteArray preIV  = privKey.mid(8, 8);
+
+    salt = buildDesSalt(engineBoots);
+
+    // IV = preIV XOR salt
+    QByteArray iv(8, '\0');
+    for (int i = 0; i < 8; ++i) {
+        iv[i] = static_cast<char>(
+            static_cast<quint8>(preIV[i]) ^ static_cast<quint8>(salt[i])
+        );
+    }
+
+    // Padding до кратного 8
+    QByteArray padded = plain;
+    int padLen = (8 - (plain.size() % 8)) % 8;
+    if (padLen > 0) {
+        padded.append(QByteArray(padLen, '\0'));
+    }
+
+    // Генерируем расписание ключей
+    QVector<QByteArray> subkeys = desKeySchedule(desKey);
+
+    // DES-CBC
+    QByteArray cipher;
+    cipher.reserve(padded.size());
+    QByteArray feedback = iv;
+
+    for (int i = 0; i < padded.size(); i += 8) {
+        QByteArray block = padded.mid(i, 8);
+        // XOR с feedback
+        for (int j = 0; j < 8; ++j) {
+            block[j] = static_cast<char>(
+                static_cast<quint8>(block[j]) ^ static_cast<quint8>(feedback[j])
+            );
+        }
+        QByteArray encrypted = desProcessBlock(block, subkeys, false);
+        cipher.append(encrypted);
+        feedback = encrypted;
+    }
+
+    return cipher;
+}
+
+QByteArray SnmpClient::decryptScopedPduDes(const QByteArray &cipher,
+                                            const QByteArray &privKey,
+                                            int engineBoots,
+                                            const QByteArray &salt)
+{
+    Q_UNUSED(engineBoots);  // ✅ Убираем warning
+
+    if (privKey.size() < 16) {
+        qWarning() << "[SnmpClient] decryptScopedPduDes: privKey короче 16 байт";
+        return QByteArray();
+    }
+
+    if (salt.size() != 8) {
+        qWarning() << "[SnmpClient] decryptScopedPduDes: salt должен быть 8 байт";
+        return QByteArray();
+    }
+
+    if (cipher.size() % 8 != 0) {
+        qWarning() << "[SnmpClient] decryptScopedPduDes: длина шифротекста не кратна 8";
+        return QByteArray();
+    }
+
+    QByteArray desKey = privKey.left(8);
+    QByteArray preIV  = privKey.mid(8, 8);
+
+    // IV = preIV XOR salt
+    QByteArray iv(8, '\0');
+    for (int i = 0; i < 8; ++i) {
+        iv[i] = static_cast<char>(
+            static_cast<quint8>(preIV[i]) ^ static_cast<quint8>(salt[i])
+        );
+    }
+
+    QVector<QByteArray> subkeys = desKeySchedule(desKey);
+
+    // DES-CBC decrypt
+    QByteArray plain;
+    plain.reserve(cipher.size());
+    QByteArray feedback = iv;
+
+    for (int i = 0; i < cipher.size(); i += 8) {
+        QByteArray block = cipher.mid(i, 8);
+        QByteArray decrypted = desProcessBlock(block, subkeys, true);
+        // XOR с feedback
+        for (int j = 0; j < 8; ++j) {
+            decrypted[j] = static_cast<char>(
+                static_cast<quint8>(decrypted[j]) ^ static_cast<quint8>(feedback[j])
+            );
+        }
+        plain.append(decrypted);
+        feedback = block;
+    }
+
+    return plain;
+}
+

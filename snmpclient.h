@@ -23,6 +23,8 @@ struct SnmpV3User {
     QString privProtocol;   // "AES" (DES пока не поддерживаем)
     QString privPassword;
     QByteArray engineId;    // ✅ если задан — discovery пропускается
+    int engineBoots = -1;   // ✅ НОВОЕ: -1 означает "неизвестно, нужно получить"
+    int engineTime = -1;    // ✅ НОВОЕ: -1 означает "неизвестно, нужно получить"
     int securityLevel = 1;  // 0=noAuthNoPriv, 1=authNoPriv, 2=authPriv
 };
 
@@ -55,14 +57,6 @@ public:
 
     QString lastError() const { return m_lastError; }
 
-    // ✅ Отладочная проверка HMAC для готового v3-пакета.
-    // packet — SNMP-сообщение (hex), начиная с 0x30 (SEQUENCE).
-    // authKey — локализованный ключ (hex, 20 байт для SHA-1).
-    // authProtocol — "SHA" или "MD5".
-    // Возвращает true, если HMAC в пакете совпадает с пересчитанным.
-    bool debugVerifyHmac(const QByteArray &packet,
-                         const QByteArray &authKey,
-                         const QString &authProtocol);
 
 private:
     // ASN.1
@@ -166,6 +160,16 @@ private:
                                 const QByteArray &privKey,
                                 const QByteArray &iv);
     QByteArray buildAesIv(int engineBoots, int engineTime, const QByteArray &salt);
+    // ✅ DES-CBC (RFC 3414, раздел 8)
+    QByteArray encryptScopedPduDes(const QByteArray &plain,
+                                    const QByteArray &privKey,
+                                    int engineBoots,
+                                    QByteArray &salt);
+    QByteArray decryptScopedPduDes(const QByteArray &cipher,
+                                    const QByteArray &privKey,
+                                    int engineBoots,
+                                    const QByteArray &salt);
+    QByteArray buildDesSalt(int engineBoots);
 
     int m_requestId;
     QString m_lastError;
