@@ -50,6 +50,7 @@ struct EquipmentConnection {
     QString snmpV1CommunityRead;
     QString snmpV1CommunityWrite;
     bool snmpV3Enabled;
+    QString snmpV3EngineId;
     QString snmpV3Username;
     QString snmpV3AuthProtocol;
     QString snmpV3AuthPassword;
@@ -81,6 +82,7 @@ struct EquipmentConnection {
           snmpV1CommunityRead("public"),
           snmpV1CommunityWrite("private"),
           snmpV3Enabled(false),
+          snmpV3EngineId(""),
           snmpV3AuthProtocol("MD5"),
           snmpV3PrivProtocol("DES"),
           comPort(""),

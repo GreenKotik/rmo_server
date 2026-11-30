@@ -38,7 +38,6 @@ private:
     // ✅ SNMPv3 (USM)
     bool    m_useV3 = false;
     SnmpV3User m_v3User;
-    bool    m_v3Discovered = false;   // discovery выполнен успешно
 
     // ✅ Настройки датчиков (из файла документа)
     QJsonObject m_settings;

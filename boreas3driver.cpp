@@ -52,33 +52,17 @@ void Boreas3Driver::setConnectionParams(const EquipmentConnection &conn)
 
     if (m_useV3) {
         m_v3User.username     = conn.snmpV3Username;
-        m_v3User.authProtocol = conn.snmpV3AuthProtocol;   // "MD5" / "SHA"
+        m_v3User.authProtocol = conn.snmpV3AuthProtocol;
         m_v3User.authPassword = conn.snmpV3AuthPassword;
-        m_v3User.privProtocol = conn.snmpV3PrivProtocol;   // "DES" / "AES"
+        m_v3User.privProtocol = conn.snmpV3PrivProtocol;
         m_v3User.privPassword = conn.snmpV3PrivPassword;
 
-        // Пытаемся получить engineID через SNMPv1 (если community известен)
-/*        if (!conn.snmpV1CommunityRead.isEmpty()) {
-            SnmpClient probe;
-            QVariant engineIdVal;
-            if (probe.get(conn.ipAddress, conn.port, conn.snmpV1CommunityRead,
-                          "1.3.6.1.6.3.10.2.1.1.0", engineIdVal, 2000)) {
-                m_v3User.engineId = engineIdVal.toByteArray();
-                qDebug() << "[Boreas3Driver] engineID получен через SNMPv1:"
-                         << m_v3User.engineId.toHex();
-            } else {
-                qWarning() << "[Boreas3Driver] Не удалось получить engineID через SNMPv1:"
-                           << probe.lastError();
-            }
-        }*/
+        if (!conn.snmpV3EngineId.isEmpty()) {
+            m_v3User.engineId = QByteArray::fromHex(conn.snmpV3EngineId.toUtf8());
+        } else {
+            m_v3User.engineId = QByteArray();
+        }
 
-        m_v3User.engineId = QByteArray::fromHex("8000F1A203049162C43274"); // ← вставьте реальный Engine ID
-//        m_v3User.engineId = QByteArray::fromHex("000000000000000000000002"); // ← вставьте реальный Engine ID
-
-        // securityLevel:
-        //   0 = noAuthNoPriv (только username)
-        //   1 = authNoPriv   (auth-пароль задан)
-        //   2 = authPriv     (auth + priv-пароли заданы)
         if (m_v3User.authPassword.isEmpty()) {
             m_v3User.securityLevel = 0;
         } else if (m_v3User.privPassword.isEmpty()) {
@@ -86,23 +70,15 @@ void Boreas3Driver::setConnectionParams(const EquipmentConnection &conn)
         } else {
             m_v3User.securityLevel = 2;
         }
-        if (m_v3User.securityLevel == 2
-            && m_v3User.privProtocol.compare("AES", Qt::CaseInsensitive) != 0) {
-            qWarning() << "[Boreas3Driver] privProtocol" << m_v3User.privProtocol
-                       << "не поддерживается (только AES-128)";
-            // можно понизить до authNoPriv или оставить как есть — решать вам
-        }
-
-        m_v3Discovered = false;   // при смене параметров — discovery заново
 
         qDebug() << "[Boreas3Driver] Параметры SNMPv3:"
-                 << "IP=" << m_ip
-                 << "Port=" << m_port
+                 << "IP=" << m_ip << "Port=" << m_port
                  << "User=" << m_v3User.username
                  << "Auth=" << m_v3User.authProtocol
                  << "Priv=" << m_v3User.privProtocol
                  << "Level=" << m_v3User.securityLevel;
-    } else {
+    }
+    else {
         m_community = conn.snmpV1CommunityRead.isEmpty()
                       ? "public" : conn.snmpV1CommunityRead;
         qDebug() << "[Boreas3Driver] Параметры SNMPv1:"
@@ -140,21 +116,6 @@ bool Boreas3Driver::connect()
         return false;
     }
 
-
-
-    // ✅ Для SNMPv3 — проверка доступности через discovery (внутри getV3)
-    if (m_useV3) {
-        QVariant testVal;
-        if (!m_snmp.getV3(m_ip, m_port, m_v3User,
-                          OID_TEMP[0], testVal, 2000)) {
-            qWarning() << "[Boreas3Driver] SNMPv3 connect не удался:"
-                       << m_snmp.lastError();
-            m_connected = false;
-            return false;
-        }
-        m_v3Discovered = true;
-    }
-
     m_connected = true;
     emit connected(m_deviceId);
 
@@ -164,8 +125,6 @@ bool Boreas3Driver::connect()
                               .arg(m_v3User.username)
                               .arg(m_v3User.securityLevel)
                          : QString("SNMPv1 community=%1").arg(m_community));
-
-
 
     return true;
 }

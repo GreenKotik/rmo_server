@@ -383,6 +383,7 @@ private:
             conn.snmpV1CommunityRead = savedConn.snmpV1CommunityRead;
             conn.snmpV1CommunityWrite = savedConn.snmpV1CommunityWrite;
             conn.snmpV3Enabled = savedConn.snmpV3Enabled;
+            conn.snmpV3EngineId = savedConn.snmpV3EngineId;  // ✅ НОВОЕ
             conn.snmpV3Username = savedConn.snmpV3Username;
             conn.snmpV3AuthProtocol = savedConn.snmpV3AuthProtocol;
             conn.snmpV3AuthPassword = savedConn.snmpV3AuthPassword;
@@ -412,6 +413,7 @@ private:
                 m_connections[rowIndex].snmpV1CommunityRead = updatedConn.snmpV1CommunityRead;
                 m_connections[rowIndex].snmpV1CommunityWrite = updatedConn.snmpV1CommunityWrite;
                 m_connections[rowIndex].snmpV3Enabled = updatedConn.snmpV3Enabled;
+                m_connections[rowIndex].snmpV3EngineId = updatedConn.snmpV3EngineId;  // ✅ НОВОЕ
                 m_connections[rowIndex].snmpV3Username = updatedConn.snmpV3Username;
                 m_connections[rowIndex].snmpV3AuthProtocol = updatedConn.snmpV3AuthProtocol;
                 m_connections[rowIndex].snmpV3AuthPassword = updatedConn.snmpV3AuthPassword;
@@ -498,6 +500,7 @@ void onSave()
             conn.snmpV1CommunityRead = m_connections[i].snmpV1CommunityRead;
             conn.snmpV1CommunityWrite = m_connections[i].snmpV1CommunityWrite;
             conn.snmpV3Enabled = m_connections[i].snmpV3Enabled;
+            conn.snmpV3EngineId = m_connections[i].snmpV3EngineId;
             conn.snmpV3Username = m_connections[i].snmpV3Username;
             conn.snmpV3AuthProtocol = m_connections[i].snmpV3AuthProtocol;
             conn.snmpV3AuthPassword = m_connections[i].snmpV3AuthPassword;
@@ -572,6 +575,7 @@ void onSave()
         connObj["snmpV1CommunityRead"] = conn.snmpV1CommunityRead;
         connObj["snmpV1CommunityWrite"] = conn.snmpV1CommunityWrite;
         connObj["snmpV3Enabled"] = conn.snmpV3Enabled;
+        connObj["snmpV3EngineId"] = conn.snmpV3EngineId;  // ✅ НОВОЕ
         connObj["snmpV3Username"] = conn.snmpV3Username;
         connObj["snmpV3AuthProtocol"] = conn.snmpV3AuthProtocol;
         connObj["snmpV3AuthPassword"] = conn.snmpV3AuthPassword;

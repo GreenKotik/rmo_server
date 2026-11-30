@@ -163,6 +163,21 @@ public:
         );
         QFormLayout *snmpV3Layout = new QFormLayout(snmpV3Group);
 
+        // ✅ НОВОЕ: Поле Engine ID (первое в блоке SNMP V3)
+        snmpV3EngineIdEdit = new QLineEdit(this);
+        snmpV3EngineIdEdit->setPlaceholderText("8000F1A203... (HEX-строка)");
+        snmpV3EngineIdEdit->setToolTip(
+            "Engine ID контроллера (можно скопировать из веб-интерфейса устройства).\n"
+            "Формат: HEX-строка без пробелов и префикса 0x.\n"
+            "Пример: 8000F1A2038034281690A6"
+        );
+        snmpV3EngineIdEdit->setStyleSheet(
+            "QLineEdit { padding: 4px; border: 1px solid #B0B0B0; border-radius: 3px; "
+            "font-family: Consolas, monospace; }"
+            "QLineEdit:focus { border: 1px solid #005A9E; }"
+        );
+        snmpV3Layout->addRow("Engine ID:", snmpV3EngineIdEdit);
+
         snmpV3UsernameEdit = new QLineEdit(this);
         snmpV3UsernameEdit->setStyleSheet(
             "QLineEdit { padding: 4px; border: 1px solid #B0B0B0; border-radius: 3px; }"
@@ -261,6 +276,7 @@ public:
         communityReadEdit->setText(conn.snmpV1CommunityRead);
         communityWriteEdit->setText(conn.snmpV1CommunityWrite);
         snmpV3Group->setChecked(conn.snmpV3Enabled);
+        snmpV3EngineIdEdit->setText(conn.snmpV3EngineId);
         snmpV3UsernameEdit->setText(conn.snmpV3Username);
         snmpV3AuthProtoCombo->setCurrentText(conn.snmpV3AuthProtocol);
         snmpV3AuthPassEdit->setText(conn.snmpV3AuthPassword);
@@ -288,6 +304,7 @@ public:
         conn.snmpV1CommunityRead = communityReadEdit->text();
         conn.snmpV1CommunityWrite = communityWriteEdit->text();
         conn.snmpV3Enabled = snmpV3Group->isChecked();
+        conn.snmpV3EngineId = snmpV3EngineIdEdit->text().trimmed();
         conn.snmpV3Username = snmpV3UsernameEdit->text();
         conn.snmpV3AuthProtocol = snmpV3AuthProtoCombo->currentText();
         conn.snmpV3AuthPassword = snmpV3AuthPassEdit->text();
@@ -364,6 +381,7 @@ private:
 
     // SNMP V3
     QGroupBox *snmpV3Group;
+    QLineEdit *snmpV3EngineIdEdit;      // ✅ НОВОЕ
     QLineEdit *snmpV3UsernameEdit;
     QComboBox *snmpV3AuthProtoCombo;
     QLineEdit *snmpV3AuthPassEdit;

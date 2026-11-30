@@ -437,6 +437,7 @@ void BaseDocWidget::loadAndValidateEquipmentConnections()
         conn.snmpV1CommunityRead = "public";
         conn.snmpV1CommunityWrite = "private";
         conn.snmpV3Enabled = false;
+        conn.snmpV3EngineId = "";
         conn.snmpV3Username = "";
         conn.snmpV3AuthProtocol = "MD5";
         conn.snmpV3AuthPassword = "";
@@ -506,6 +507,7 @@ void BaseDocWidget::loadAndValidateEquipmentConnections()
         m_equipmentConnections[i].snmpV1CommunityRead = connObj.value("snmpV1CommunityRead").toString("public");
         m_equipmentConnections[i].snmpV1CommunityWrite = connObj.value("snmpV1CommunityWrite").toString("private");
         m_equipmentConnections[i].snmpV3Enabled = connObj.value("snmpV3Enabled").toBool(false);
+        m_equipmentConnections[i].snmpV3EngineId = connObj.value("snmpV3EngineId").toString();  // ✅ НОВОЕ
         m_equipmentConnections[i].snmpV3Username = connObj.value("snmpV3Username").toString();
         m_equipmentConnections[i].snmpV3AuthProtocol = connObj.value("snmpV3AuthProtocol").toString("MD5");
         m_equipmentConnections[i].snmpV3AuthPassword = connObj.value("snmpV3AuthPassword").toString();
@@ -839,7 +841,7 @@ void BaseDocWidget::resetWidgetState()
 
     // 5. Сбрасываем флаг первого опроса — чтобы при появлении нового устройства
     //    индикатор снова включился
-//    m_firstPollReceived = false;
+    m_firstPollReceived = false;
 
     // 6. Сбрасываем индикатор заголовка в серый (нет данных)
     if (m_titleIndicator) {
