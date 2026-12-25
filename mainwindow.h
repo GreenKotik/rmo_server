@@ -276,6 +276,7 @@ private slots:
     void newTransmitter();
     void newModulator();
     void newEnergo();
+    void newMeteostation();
     void openDocument();
     void saveDocument();
     void saveAsDocument();
@@ -380,6 +381,7 @@ private:
     QAction *newTxAct = nullptr;
     QAction *newModAct = nullptr;
     QAction *newEnrAct = nullptr;
+    QAction *newMetAct = nullptr;
     QAction *openAct = nullptr;
     QAction *configAct = nullptr;
     QAction *userConfigAct = nullptr;

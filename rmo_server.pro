@@ -33,6 +33,9 @@ unix:!macx {
 # СОРСЫ
 # =====================================================
 SOURCES += \
+    meteostationdriver.cpp \
+    meteostationwidget.cpp \
+    modulatorbanner.cpp \
     qaesencryption.cpp \
     alarmpanel.cpp \
     alarmregistry.cpp \
@@ -73,6 +76,7 @@ SOURCES += \
     screenconfigdialog.cpp \
     databasemanager.cpp \
     serialportclient.cpp \
+    shareddocdataregistry.cpp \
     snmpclient.cpp \
     stubtab.cpp \
     switchtab.cpp \
@@ -82,6 +86,9 @@ SOURCES += \
     useractionlogdialog.cpp
 
 HEADERS += \
+    meteostationdriver.h \
+    meteostationwidget.h \
+    modulatorbanner.h \
     qaesencryption.h \
     alarmpanel.h \
     alarmregistry.h \
@@ -136,6 +143,7 @@ HEADERS += \
     databasemanager.h \
     serialportclient.h \
     serverclientconfigdialog.h \
+    shareddocdataregistry.h \
     snmpclient.h \
     stubtab.h \
     switchtab.h \
@@ -149,6 +157,7 @@ FORMS += \
     antennaform.ui \
     databasedialog.ui \
     dataviewdialog.ui \
+    meteostationform.ui \
     modulatortab.ui \
     peredatchikform.ui \
     modulatorform.ui \

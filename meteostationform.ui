@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ui version="4.0">
+ <class>MeteostationForm</class>
+ <widget class="QWidget" name="MeteostationForm">
+  <property name="geometry">
+   <rect><x>0</x><y>0</y><width>475</width><height>240</height></rect>
+  </property>
+  <property name="windowTitle">
+   <string>Метеостанция</string>
+  </property>
+  <layout class="QGridLayout" name="gridLayout">
+   <!-- Строка 1: Температуры -->
+   <item row="0" column="0"><widget class="QLabel" name="label"><property name="text"><string>T1:</string></property></widget></item>
+   <item row="0" column="1"><widget class="QLabel" name="lblT1"><property name="text"><string>--.-</string></property></widget></item>
+   <item row="0" column="2"><widget class="QLabel" name="label_2"><property name="text"><string>T2:</string></property></widget></item>
+   <item row="0" column="3"><widget class="QLabel" name="lblT2"><property name="text"><string>--.-</string></property></widget></item>
+   <item row="0" column="4"><widget class="QLabel" name="label_3"><property name="text"><string>T3:</string></property></widget></item>
+   <item row="0" column="5"><widget class="QLabel" name="lblT3"><property name="text"><string>--.-</string></property></widget></item>
+   <item row="0" column="6"><widget class="QLabel" name="label_4"><property name="text"><string>T4:</string></property></widget></item>
+   <item row="0" column="7"><widget class="QLabel" name="lblT4"><property name="text"><string>--.-</string></property></widget></item>
+
+   <!-- Строка 2: Осадки и вода -->
+   <item row="1" column="0"><widget class="QLabel" name="label_5"><property name="text"><string>Осадки:</string></property></widget></item>
+   <item row="1" column="1" colspan="2"><widget class="QLabel" name="lblPrecip"><property name="text"><string>—</string></property></widget></item>
+   <item row="1" column="3"><widget class="QLabel" name="label_6"><property name="text"><string>Вода:</string></property></widget></item>
+   <item row="1" column="4" colspan="2"><widget class="QLabel" name="lblWater"><property name="text"><string>—</string></property></widget></item>
+
+   <!-- Строка 3: Реле -->
+   <item row="2" column="0"><widget class="QLabel" name="label_7"><property name="text"><string>Реле:</string></property></widget></item>
+   <item row="2" column="1"><widget class="QLabel" name="lblRelay1"><property name="text"><string>ВЫКЛ</string></property></widget></item>
+   <item row="2" column="2"><widget class="QLabel" name="lblRelay2"><property name="text"><string>ВЫКЛ</string></property></widget></item>
+   <item row="2" column="3"><widget class="QLabel" name="lblRelay3"><property name="text"><string>ВЫКЛ</string></property></widget></item>
+   <item row="2" column="4"><widget class="QLabel" name="lblRelay4"><property name="text"><string>ВЫКЛ</string></property></widget></item>
+   <item row="2" column="5"><widget class="QLabel" name="lblRelay5"><property name="text"><string>ВЫКЛ</string></property></widget></item>
+
+   <!-- Строка 4: Батарея, режим, ADC -->
+   <item row="3" column="0"><widget class="QLabel" name="label_8"><property name="text"><string>Батарея:</string></property></widget></item>
+   <item row="3" column="1"><widget class="QLabel" name="lblBattery"><property name="text"><string>--.-</string></property></widget></item>
+   <item row="3" column="2"><widget class="QLabel" name="label_9"><property name="text"><string>Режим:</string></property></widget></item>
+   <item row="3" column="3"><widget class="QLabel" name="lblWorkMode"><property name="text"><string>--</string></property></widget></item>
+   <item row="3" column="4"><widget class="QLabel" name="label_10"><property name="text"><string>ADC err:</string></property></widget></item>
+   <item row="3" column="5"><widget class="QLabel" name="lblAdcError"><property name="text"><string>--</string></property></widget></item>
+  </layout>
+ </widget>
+ <resources/>
+ <connections/>
+</ui>

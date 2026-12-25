@@ -4,6 +4,7 @@
 #include "modulatorcontroldialog.h"
 #include "equipmentsettingsdialog.h"  // ✅ ДОБАВИТЬ
 #include "mainwindow.h"
+#include "alarmregistry.h" // ✅ Добавляем для получения текста аварии
 #include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -54,6 +55,22 @@ ModulatorWidget::ModulatorWidget(QWidget *parent)
 
     ui->label_20->setText("Modulator ?");
     ui->label_20->setStyleSheet("color: gray;");
+
+    // ✅ Инициализация баннера
+    m_banner = new ModulatorBanner(this);
+    m_banner->setAttribute(Qt::WA_TransparentForMouseEvents, false);
+
+    // Соединяем сигнал баннера с нашим слотом
+    connect(m_banner, &ModulatorBanner::confirmClicked,
+            this, &ModulatorWidget::onBannerAlarmConfirmed);
+
+    // ✅ ВАЖНО: Устанавливаем геометрию сразу, чтобы баннер был готов к показу
+    // Вместо: m_banner->setGeometry(this->rect());
+    // Оставляем нулевую геометрию — resizeEvent сам всё настроит
+    m_banner->setGeometry(0, 0, 0, 0);
+    m_banner->hide(); // Скрываем, но не удаляем
+
+    qDebug() << "[ModulatorWidget] Баннер создан. Видим:" << m_banner->isVisible();
 }
 
 ModulatorWidget::~ModulatorWidget()
@@ -307,13 +324,56 @@ void ModulatorWidget::updateUIFromBuffer()
              << "mod2_productName=" << currentData.mod2_productName
              << "mod2_temperature=" << currentData.mod2_temperature;
 
-    // --- Б. Агрегация ошибок по всем устройствам ---
+    // --- Б. Агрегация ошибок ---
     currentData.ErrorsAll = buildErrorsAllString();
 
-    // --- В. Определяем, пора ли писать в БД ---
+    // --- В. ПРОВЕРКА НЕПОДТВЕРЖДЁННЫХ АВАРИЙ ДЛЯ БАННЕРА ---
+    QList<int> activeUnacknowledgedAlarms;
+    {
+        QReadLocker locker(&m_dataLock);
+
+        // ✅ ОТЛАДКА: выводим все ошибки
+        qDebug() << "[ModulatorBanner] Проверка аварий. m_deviceErrors.size() ="
+                 << m_deviceErrors.size();
+
+        for (auto it = m_deviceErrors.constBegin(); it != m_deviceErrors.constEnd(); ++it) {
+            qDebug() << "[ModulatorBanner] deviceId:" << it.key()
+                     << "ошибки:" << it.value();
+
+            for (int code : it.value()) {
+                bool isAcknowledged = m_acknowledgedAlarms.contains(code);
+                qDebug() << "[ModulatorBanner] Код аварии:" << code
+                         << "подтверждена:" << isAcknowledged;
+
+                if (!isAcknowledged) {
+                    activeUnacknowledgedAlarms.append(code);
+                }
+            }
+        }
+    }
+
+    qDebug() << "[ModulatorBanner] Неподтверждённых аварий:"
+             << activeUnacknowledgedAlarms.size()
+             << "Баннер видим:" << (m_banner ? m_banner->isVisible() : false);
+
+    // Если есть неподтверждённые аварии, а баннер сейчас скрыт — показываем его
+    if (!activeUnacknowledgedAlarms.isEmpty() && m_banner && !m_banner->isVisible()) {
+        int codeToShow = activeUnacknowledgedAlarms.first();
+        QString alarmText = AlarmRegistry::instance().getMessage(codeToShow);
+        qDebug() << "[ModulatorBanner] Показываем баннер с кодом:" << codeToShow
+                 << "текст:" << alarmText;
+        m_banner->showAlarm(alarmText, codeToShow);
+    }
+    // Если аварий больше нет, а баннер виден — скрываем его
+    else if (activeUnacknowledgedAlarms.isEmpty() && m_banner && m_banner->isVisible()) {
+        qDebug() << "[ModulatorBanner] Скрываем баннер (аварий нет)";
+        m_banner->hideAlarm();
+    }
+
+    // --- Г. Определяем, пора ли писать в БД ---
     currentData.writeToDb = shouldWriteToDb(currentData.ErrorsAll);
 
-    // --- Г. Запись в БД (только по флагу) ---
+    // --- Д. Запись в БД ---
     if (currentData.writeToDb) {
         if (!m_filePath.isEmpty()) {
             const bool ok = DatabaseManager::instance().logDocumentData(
@@ -321,18 +381,16 @@ void ModulatorWidget::updateUIFromBuffer()
             if (!ok) {
                 qWarning() << "[ModulatorWidget] ❌ Не удалось записать данные в БД";
             }
-        } else {
-            qWarning() << "[ModulatorWidget] ⚠️ m_filePath пуст, запись в БД пропущена";
         }
     }
 
-    // --- Г. Рассылка клиентам (один раз за цикл) ---
+    // --- Е. Рассылка клиентам ---
     QJsonObject networkPayload;
     networkPayload["action"] = "KanalModulatorDataUpdate";
     networkPayload["data"] = currentData.toJsonObject();
     broadcastDocUpdate(networkPayload);
 
-    // --- Д. ФИНАЛИЗАЦИЯ ЦИКЛА ---
+    // --- Ж. ФИНАЛИЗАЦИЯ ЦИКЛА ---
     finalizePollCycle();
 }
 
@@ -451,4 +509,76 @@ void ModulatorWidget::onFileLoaded()
     qDebug() << "[ModulatorWidget] onFileLoaded для:" << m_filePath;
     // Специфичных настроек для модулятора пока нет.
     // Метод оставлен для единообразия с другими виджетами.
+}
+
+// ✅ УПРАВЛЕНИЕ РАЗМЕРОМ БАННЕРА
+void ModulatorWidget::resizeEvent(QResizeEvent *event)
+{
+    BaseDocWidget::resizeEvent(event);
+
+    if (m_banner) {
+        // ✅ Находим заголовок документа (CustomTitleBar) в иерархии
+        int titleBarHeight = 0;
+
+        // Ищем CustomTitleBar среди дочерних виджетов
+        QWidget *titleBar = this->findChild<CustomTitleBar*>();
+
+        if (titleBar) {
+            // Получаем геометрию заголовка относительно этого виджета
+            QRect titleRect = titleBar->geometry();
+            titleBarHeight = titleRect.bottom() + 1; // нижняя граница заголовка
+            qDebug() << "[ModulatorWidget] Найден заголовок. Высота:" << titleBarHeight;
+        } else {
+            // Если заголовок не найден как дочерний — ищем в родителе (QMdiSubWindow)
+            if (QWidget *parentWin = parentWidget()) {
+                titleBar = parentWin->findChild<CustomTitleBar*>();
+                if (titleBar) {
+                    // Переводим координаты заголовка в систему координат ModulatorWidget
+                    QPoint titleBottomRight = titleBar->mapTo(this,
+                        QPoint(titleBar->width(), titleBar->height()));
+                    titleBarHeight = titleBottomRight.y();
+                    qDebug() << "[ModulatorWidget] Заголовок в родителе. Высота:" << titleBarHeight;
+                }
+            }
+        }
+
+        // Если заголовок так и не найден — используем стандартную высоту 28px
+        if (titleBarHeight == 0) {
+            titleBarHeight = 28;
+            qDebug() << "[ModulatorWidget] Заголовок не найден, используем отступ" << titleBarHeight;
+        }
+
+        // ✅ Область под заголовком, уменьшенная на 5 px со всех сторон
+        QRect area(0, titleBarHeight, width(), height() - titleBarHeight);
+        m_banner->setGeometry(area.adjusted(5, 5, -5, -5));
+
+        if (m_banner->isVisible()) {
+            m_banner->raise();
+        }
+    }
+}
+
+// ✅ ОБРАБОТКА ПОДТВЕРЖДЕНИЯ С БАННЕРА
+void ModulatorWidget::onBannerAlarmConfirmed(int alarmCode)
+{
+    // 1. Вызываем стандартный метод базового класса.
+    // Он запишет действие в БД (DatabaseManager::logUserAction)
+    // и добавит код в m_acknowledgedAlarms.
+    onAlarmAcknowledged(alarmCode);
+
+    // 2. Скрываем баннер
+    m_banner->hideAlarm();
+
+    // 3. Принудительно обновляем UI, чтобы проверить, есть ли ещё неподтверждённые аварии
+    updateUIFromBuffer();
+}
+
+void ModulatorWidget::showEvent(QShowEvent *event)
+{
+    BaseDocWidget::showEvent(event);
+
+    // При каждом показе окна гарантируем, что баннер сверху
+    if (m_banner) {
+        m_banner->raise();
+    }
 }

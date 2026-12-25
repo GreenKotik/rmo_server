@@ -6,6 +6,7 @@
 #include "ledindicator.h"     // ✅ Для LedIndicator
 #include "ringindicator.h"    // ✅ Для RingIndicator
 #include "databuffer.h"
+#include "modulatorbanner.h"  // ✅ ДОБАВИТЬ ЭТУ СТРОКУ
 #include <QJsonObject>
 #include <memory>
 
@@ -41,17 +42,23 @@ protected:
 
     // ✅ Переопределяем — вызывается после загрузки файла
     void onFileLoaded() override;
+    // ✅ ДОБАВИТЬ ЭТИ ДВА МЕТОДА для управления Z-порядком баннера
+    void resizeEvent(QResizeEvent *event) override;
+    void showEvent(QShowEvent *event) override;
 
 private slots:
     void onFieldChanged();
     void onApplyClicked();
     void onOpenControlDialog();  // ✅ ДОБАВЛЕНО
+    // ✅ НОВЫЙ СЛОТ: Обработка подтверждения аварии с баннера
+    void onBannerAlarmConfirmed(int alarmCode);
 
 private:
     Ui::ModulatorForm *ui;
     ModulatorControlDialog *m_controlDialog = nullptr;  // ✅ НОВОЕ ПОЛЕ
     // ✅ Двойной буфер для агрегации данных канала модулятора
     DoubleBuffer<KanalModulatorData> m_dataBuffer;
+    ModulatorBanner *m_banner = nullptr; // ✅ ДОБАВИТЬ ЭТУ СТРОКУ
 };
 
 #endif // MODULATORWIDGET_H

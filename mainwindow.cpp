@@ -5,6 +5,7 @@
 #include "peredatchikwidget.h"
 #include "modulatorwidget.h"
 #include "energowidget.h"
+#include "meteostationwidget.h"
 #include "authdialog.h"
 #include "databasemanager.h"
 #include "usermanagementdialog.h"
@@ -285,6 +286,7 @@ MainWindow::MainWindow(AppMode mode, const QJsonObject &clientConfig, QWidget *p
                     if (typeStr == "transmitter") t = DocType::Transmitter;
                     else if (typeStr == "modulator") t = DocType::Modulator;
                     else if (typeStr == "energo") t = DocType::Energo;
+                    else if (typeStr == "meteostation") t = DocType::Meteostation;
 
                     // ✅ Пока — все документы в первую группу.
                     openDocumentFromConfig(d["path"].toString(), t, d["port"].toInt(0));
@@ -356,6 +358,14 @@ static QIcon createEquipmentIcon(const QString &type)
         poly << QPoint(13, 2) << QPoint(7, 12) << QPoint(11, 12)
              << QPoint(9, 22) << QPoint(17, 10) << QPoint(13, 10);
         p.drawPolygon(poly);
+    }
+    else if (type == "meteostation") {
+        p.setBrush(QColor("#00838F"));
+        p.drawEllipse(4, 4, 16, 16);       // корпус
+        p.setBrush(Qt::white);
+        p.drawEllipse(8, 8, 8, 8);         // датчик
+        p.setBrush(QColor("#00838F"));
+        p.drawRect(11, 1, 2, 4);           // антенна
     }
     else if (type == "open") {
         p.setBrush(QColor("#546E7A"));
@@ -632,6 +642,7 @@ void MainWindow::broadcastConfigToClients()
                 else if (w->docType() == DocType::Transmitter) d["type"] = "transmitter";
                 else if (w->docType() == DocType::Modulator) d["type"] = "modulator";
                 else if (w->docType() == DocType::Energo) d["type"] = "energo";
+                else if (w->docType() == DocType::Meteostation) d["type"] = "meteostation";
                 d["port"] = w->getDocPort();
             }
             docs.append(d);
@@ -726,6 +737,7 @@ BaseDocWidget* MainWindow::createDocumentFromFile(const QString &path,
         else if (ext == "per") type = DocType::Transmitter;
         else if (ext == "mod") type = DocType::Modulator;
         else if (ext == "enr") type = DocType::Energo;
+        else if (ext == "met") type = DocType::Meteostation;
     }
 
     // Группа по умолчанию — активная.
@@ -744,6 +756,7 @@ BaseDocWidget* MainWindow::createDocumentFromFile(const QString &path,
         case DocType::Transmitter: doc = new PeredatchikWidget(this); break;
         case DocType::Modulator:   doc = new ModulatorWidget(this); break;
         case DocType::Energo:      doc = new EnergoWidget(this); break;
+        case DocType::Meteostation: doc = new MeteostationWidget(this); break;
     }
     if (!doc) return nullptr;
 
@@ -771,6 +784,7 @@ BaseDocWidget* MainWindow::createDocumentFromFile(const QString &path,
             case DocType::Transmitter: prefix = "New_Tx";  suffix = ".per"; break;
             case DocType::Modulator:   prefix = "New_Mod"; suffix = ".mod"; break;
             case DocType::Energo:      prefix = "New_Enr"; suffix = ".enr"; break;
+            case DocType::Meteostation: prefix = "New_Met"; suffix = ".met"; break;
         }
         QString fullPath = getAppDir() + QString("/%1_%2%3")
             .arg(prefix)
@@ -995,6 +1009,7 @@ QString MainWindow::docTypeToString(DocType type)
         case DocType::Transmitter: return "transmitter";
         case DocType::Modulator:   return "modulator";
         case DocType::Energo:      return "energo";
+        case DocType::Meteostation: return "meteostation";
         default:                   return "unknown";
     }
 }
@@ -1007,6 +1022,7 @@ void MainWindow::openDocumentFromConfig(const QString &path, DocType type, quint
         case DocType::Transmitter: doc = new PeredatchikWidget(this); break;
         case DocType::Modulator:   doc = new ModulatorWidget(this); break;
         case DocType::Energo:      doc = new EnergoWidget(this); break;
+        case DocType::Meteostation: doc = new MeteostationWidget(this); break;
     }
 
     if (!doc) return;
@@ -1068,6 +1084,10 @@ void MainWindow::setupActions()
     newEnrAct->setIcon(createEquipmentIcon("energo"));
     connect(newEnrAct, &QAction::triggered, this, &MainWindow::newEnergo);
 
+    newMetAct = new QAction("Новая Метеостанция", this);
+    newMetAct->setIcon(createEquipmentIcon("meteostation"));
+    connect(newMetAct, &QAction::triggered, this, &MainWindow::newMeteostation);
+
     openAct = new QAction("&Открыть...", this);
     openAct->setIcon(createEquipmentIcon("open"));
     openAct->setShortcut(QKeySequence::Open);
@@ -1111,6 +1131,7 @@ void MainWindow::setupActions()
     newMenu->addAction(newTxAct);
     newMenu->addAction(newModAct);
     newMenu->addAction(newEnrAct);
+    newMenu->addAction(newMetAct);
     fileMenu->addAction(openAct);
     fileMenu->addSeparator();
     fileMenu->addAction(saveAct);
@@ -1124,6 +1145,7 @@ void MainWindow::setupActions()
     mainToolBar->addAction(newTxAct);
     mainToolBar->addAction(newModAct);
     mainToolBar->addAction(newEnrAct);
+    mainToolBar->addAction(newMetAct);
     mainToolBar->addSeparator();
     mainToolBar->addAction(openAct);
     mainToolBar->addAction(saveAct);
@@ -1355,10 +1377,11 @@ void MainWindow::newAntenna()     { createDocumentFromFile(QString(), DocType::A
 void MainWindow::newTransmitter() { createDocumentFromFile(QString(), DocType::Transmitter); QTimer::singleShot(20, this, &MainWindow::applyGridLayoutAll); }
 void MainWindow::newModulator()   { createDocumentFromFile(QString(), DocType::Modulator); QTimer::singleShot(20, this, &MainWindow::applyGridLayoutAll); }
 void MainWindow::newEnergo()      { createDocumentFromFile(QString(), DocType::Energo); QTimer::singleShot(20, this, &MainWindow::applyGridLayoutAll); }
+void MainWindow::newMeteostation() { createDocumentFromFile(QString(), DocType::Meteostation); QTimer::singleShot(20, this, &MainWindow::applyGridLayoutAll); }
 
 void MainWindow::openDocument()
 {
-    QString filter = "Все документы (*.ant *.per *.mod *.enr);;Антенна (*.ant);;Передатчик (*.per);;Модулятор (*.mod);;Энерго (*.enr)";
+    QString filter = "Все документы (*.ant *.per *.mod *.enr *.met);;Антенна (*.ant);;Передатчик (*.per);;Модулятор (*.mod);;Энерго (*.enr);;Метеостанция (*.met)";
     QString filePath = QFileDialog::getOpenFileName(this, "Открыть документ", getAppDir(), filter);
 
     if (!filePath.isEmpty()) {
@@ -1402,7 +1425,8 @@ void MainWindow::saveAsDocument()
         case DocType::Antenna:     filter = "Антенна (*.ant)"; break;
         case DocType::Transmitter: filter = "Передатчик (*.per)"; break;
         case DocType::Modulator:   filter = "Модулятор (*.mod)"; break;
-        case DocType::Energo:      filter = "Энерго (*.enr)"; break;
+        case DocType::Energo:      filter = "Энергетика (*.enr)"; break;
+        case DocType::Meteostation: filter = "Метеостанция (*.met)"; break;
     }
 
     QString filePath = QFileDialog::getSaveFileName(this, "Сохранить как",
@@ -1413,7 +1437,8 @@ void MainWindow::saveAsDocument()
             if (filter.contains("ant")) filePath += ".ant";
             else if (filter.contains("per")) filePath += ".per";
             else if (filter.contains("mod")) filePath += ".mod";
-            else filePath += ".enr";
+            else if (filter.contains("enr")) filePath += ".enr";
+            else filePath += ".met";
         }
         doc->setFilePath(filePath);
         doc->saveToFile();
@@ -1611,6 +1636,7 @@ void MainWindow::applyUserPermissions()
         newTxAct->setEnabled(false);
         newModAct->setEnabled(false);
         newEnrAct->setEnabled(false);
+        newMetAct->setEnabled(false);
         openAct->setEnabled(false);
         saveAct->setEnabled(false);
         saveAsAct->setEnabled(false);
@@ -1644,6 +1670,7 @@ void MainWindow::applyUserPermissions()
     newTxAct->setEnabled(canCreate);
     newModAct->setEnabled(canCreate);
     newEnrAct->setEnabled(canCreate);
+    newMetAct->setEnabled(canCreate);
     openAct->setEnabled(canOpen);
     saveAct->setEnabled(canSave);
     saveAsAct->setEnabled(canSave);
@@ -1850,6 +1877,7 @@ void MainWindow::showEquipmentConfig()
     else if (ext == "per") docType = DocType::Transmitter;
     else if (ext == "mod") docType = DocType::Modulator;
     else if (ext == "enr") docType = DocType::Energo;
+    else if (ext == "met") docType = DocType::Meteostation;
     else {
         QMessageBox::warning(this, "Ошибка", "Неизвестный тип документа.");
         return;
@@ -1877,7 +1905,15 @@ QStringList MainWindow::getEquipmentConnectionNames(DocType type)
                 << "Позиционер азимута"
                 << "Позиционер угла места"
                 << "Энкодер азимута"
-                << "Энкодер угла места";
+                << "Энкодер угла места"
+                << "Температура"
+                << "Тепловентилятор 1"
+                << "Тепловентилятор 2"
+                << "Тепловентилятор 3"
+                << "Тепловентилятор 4"
+                << "Тепловентилятор 5"
+                << "Вентилятор рефлектора"
+                << "Контроль токов";
         case DocType::Transmitter:
             return QStringList()
                 << "Усилитель мощности \"А\""
@@ -1918,6 +1954,9 @@ QStringList MainWindow::getEquipmentConnectionNames(DocType type)
                 << "ИБП-2"
                 << "ИБП-3"
                 << "Температура";
+        case DocType::Meteostation:
+            return QStringList()
+                << "Метеостанция";
         default:
             return QStringList() << "";
     }
@@ -2068,6 +2107,16 @@ QList<QPair<QString, int>> MainWindow::getEquipmentListForRow(DocType type, int 
             break;
         case DocType::Energo:
             result << qMakePair(QString("(Не выбрано)"), ID_UNKNOWN);
+            break;
+        case DocType::Meteostation:
+            switch (rowIndex) {
+            case 0: // Метеостанция
+                result << qMakePair(QString("Teploluxe 2000"), ID_METEO_TEPLOLUXE_2000);
+                break;
+            default:
+                result << qMakePair(QString("(Не выбрано)"), ID_UNKNOWN);
+                break;
+            }
             break;
         default:
             result << qMakePair(QString("(Не выбрано)"), ID_UNKNOWN);
@@ -2469,6 +2518,7 @@ void MainWindow::onViewDataAction()
         case DocType::Transmitter: docType = 2; break;
         case DocType::Energo:      docType = 3; break;
         case DocType::Modulator:   docType = 4; break;
+        case DocType::Meteostation: docType = 5; break;
         default: return;
     }
 
