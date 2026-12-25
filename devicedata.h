@@ -460,6 +460,72 @@ struct ModulatorData : public IDeviceData {
     }
 };
 
+
+// --- Данные метеостанции TEPLOLUXE 2000 (Modbus TCP) ---
+struct MeteostationData : public IDeviceData {
+    int m_deviceId;
+
+    // --- Температуры (4 входа T1..T4) ---
+    double temperature[4] = {0, 0, 0, 0};
+
+    // --- Осадки / вода (из битов статусных регистров) ---
+    bool precipitation = false;   // бит 7 статуса (Д.О.)
+    bool water = false;           // бит 6 статуса (Д.В.)
+
+    // --- Состояние реле DO1..DO5 (из регистра 0) ---
+    bool relayState[5] = {false, false, false, false, false};
+
+    // --- Дополнительно ---
+    double batteryVoltage = 0.0;  // адрес 39
+    int workMode = 0;             // адрес 41
+    int adcErrorMask = 0;         // адрес 30
+
+    DeviceErrors errors;
+    QDateTime timestamp;
+
+    // ✅ ДОБАВИТЬ конструктор по умолчанию
+    MeteostationData() : m_deviceId(0) {}
+
+    MeteostationData(int deviceId) : m_deviceId(deviceId) {}
+
+    int deviceId() const override { return m_deviceId; }
+    bool hasErrors() const override { return errors.count > 0; }
+    DeviceErrors getErrors() const override { return errors; }
+    void setConnectionError() override { errors.addCode(250); }
+
+    QJsonObject toJson() const override {
+        QJsonObject obj;
+        obj["deviceId"] = m_deviceId;
+
+        if (timestamp.isValid()) {
+            obj["Дата_и_время"] = timestamp.toString(Qt::ISODate);
+        }
+
+        obj["Температура1"] = temperature[0];
+        obj["Температура2"] = temperature[1];
+        obj["Температура3"] = temperature[2];
+        obj["Температура4"] = temperature[3];
+        obj["Осадки"]       = precipitation ? 1 : 0;
+        obj["Вода"]         = water ? 1 : 0;
+        obj["Реле1"]        = relayState[0] ? 1 : 0;
+        obj["Реле2"]        = relayState[1] ? 1 : 0;
+        obj["Реле3"]        = relayState[2] ? 1 : 0;
+        obj["Реле4"]        = relayState[3] ? 1 : 0;
+        obj["Реле5"]        = relayState[4] ? 1 : 0;
+        obj["Батарея"]      = batteryVoltage;
+        obj["Режим"]        = workMode;
+        obj["ADC_error"]    = adcErrorMask;
+
+        // Сериализация ошибок
+        QJsonArray errArray;
+        for (int code : errors.codes) errArray.append(code);
+        obj["errors"] = errArray;
+
+        return obj;
+    }
+};
+
+
 // ============================================================================
 // ✅ ВСПОМОГАТЕЛЬНАЯ ФАБРИКА ДЛЯ СОЗДАНИЯ ПУСТЫХ ОБЪЕКТОВ ДАННЫХ
 // ============================================================================
@@ -484,6 +550,11 @@ inline std::shared_ptr<IDeviceData> createDeviceData(int deviceId)
     if (deviceId == ID_TEMP_SNS_BOREAS_3 ||
         deviceId == ID_TEMP_SNS_TE_MONITOR_V6) {
         return std::make_shared<TemperaturaData>(deviceId);
+    }
+
+    // ✅ Метеостанция TEPLOLUXE 2000
+    if (deviceId == ID_METEO_TEPLOLUXE_2000) {
+        return std::make_shared<MeteostationData>(deviceId);
     }
 
     // Если тип неизвестен или специфичен, можно вернуть заглушку или расширить фабрику

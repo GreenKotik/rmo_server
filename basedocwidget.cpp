@@ -1137,6 +1137,7 @@ int BaseDocWidget::databaseDocTypeCode() const
         case DocType::Transmitter: return 2;
         case DocType::Energo:      return 3;
         case DocType::Modulator:   return 4;
+        case DocType::Meteostation: return 5;
         default:                   return 0;
     }
 }

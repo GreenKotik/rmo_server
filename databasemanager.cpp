@@ -113,12 +113,24 @@ bool DatabaseManager::ensureDocumentTableExists(const QString &filePath, int doc
             "\"Temperatura1\" REAL, \"Temperatura2\" REAL, \"ErrorsAll\" TEXT, \"ProtokolIBP1\" TEXT, \"ProtokolIBP2\" TEXT, \"ProtokolIBP3\" TEXT"
             ")").arg(quotedTableName);
     }
+
     else if (docType == 4) { // Модулятор
         createSql = QString("CREATE TABLE %1 ("
             "id SERIAL PRIMARY KEY, \"Дата_и_время\" TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "
             "\"Статус\" VARCHAR(50), \"ErrorsAll\" TEXT"
             ")").arg(quotedTableName);
     }
+
+    else if (docType == 5) { // Метеостанция TEPLOLUXE 2000
+        createSql = QString("CREATE TABLE %1 ("
+            "id SERIAL PRIMARY KEY, \"Дата_и_время\" TIMESTAMP DEFAULT CURRENT_TIMESTAMP, "
+            "\"Температура1\" REAL, \"Температура2\" REAL, \"Температура3\" REAL, \"Температура4\" REAL, "
+            "\"Осадки\" SMALLINT, \"Вода\" SMALLINT, "
+            "\"Реле1\" SMALLINT, \"Реле2\" SMALLINT, \"Реле3\" SMALLINT, \"Реле4\" SMALLINT, \"Реле5\" SMALLINT, "
+            "\"ErrorsAll\" TEXT"
+            ")").arg(quotedTableName);
+    }
+
     else {
         qWarning() << "[DB] Неизвестный тип документа:" << docType;
         return false;
@@ -155,6 +167,9 @@ void DatabaseManager::migrateTableIfNeeded(const QString &safeTableName, int doc
 //        requiredFields["\"Спутник\""] = "VARCHAR(50)";
 //        requiredFields["\"PerPowerIn1\""] = "REAL";
 //        requiredFields["\"Новое_Поле\""] = "REAL";  // ✅ НОВОЕ ПОЛЕ
+    }
+    else if (docType == 5) {
+//        requiredFields[...] = ...;
     }
 
     // Проверяем каждое поле
@@ -561,6 +576,7 @@ bool DatabaseManager::logDocumentData(const QString &filePath, int docType, cons
 
         break;
     }
+
     case 4: { // Модулятор (docType 4)
         sql = QString("INSERT INTO \"%1\" (\"Дата_и_время\", \"Статус\", \"ErrorsAll\") "
                       "VALUES (:ts, :stat, :err)").arg(quotedTableName);
@@ -571,6 +587,33 @@ bool DatabaseManager::logDocumentData(const QString &filePath, int docType, cons
         query.bindValue(":stat", getString("Статус"));
         query.bindValue(":err", getString("ErrorsAll"));
         // TODO: Добавьте поля модулятора, когда определите их список
+        break;
+    }
+
+    case 5: { // Метеостанция TEPLOLUXE 2000
+        sql = QString("INSERT INTO %1 (\"Дата_и_время\", "
+                      "\"Температура1\", \"Температура2\", \"Температура3\", \"Температура4\", "
+                      "\"Осадки\", \"Вода\", "
+                      "\"Реле1\", \"Реле2\", \"Реле3\", \"Реле4\", \"Реле5\", \"ErrorsAll\") "
+                      "VALUES (:ts, :t1, :t2, :t3, :t4, :precip, :water, "
+                      ":r1, :r2, :r3, :r4, :r5, :err)")
+              .arg(quotedTableName);
+        query.prepare(sql);
+        QDateTime ts = QDateTime::fromString(data.value("Дата_и_время").toString(), Qt::ISODate);
+        if (!ts.isValid()) ts = QDateTime::currentDateTime();
+        query.bindValue(":ts", ts);
+        query.bindValue(":t1", getDouble("Температура1"));
+        query.bindValue(":t2", getDouble("Температура2"));
+        query.bindValue(":t3", getDouble("Температура3"));
+        query.bindValue(":t4", getDouble("Температура4"));
+        query.bindValue(":precip", getInt("Осадки"));
+        query.bindValue(":water", getInt("Вода"));
+        query.bindValue(":r1", getInt("Реле1"));
+        query.bindValue(":r2", getInt("Реле2"));
+        query.bindValue(":r3", getInt("Реле3"));
+        query.bindValue(":r4", getInt("Реле4"));
+        query.bindValue(":r5", getInt("Реле5"));
+        query.bindValue(":err", getString("ErrorsAll"));
         break;
     }
 

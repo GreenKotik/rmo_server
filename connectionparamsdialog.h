@@ -36,13 +36,13 @@ public:
 
         interfaceCombo = new QComboBox(this);
         interfaceCombo->addItems({
-            "TCP/IP",
-            "SNMP",
-            "Modbus TCP",
-            "Modbus RTU",
             "RS-232",
             "RS-422",
-            "RS-485"
+            "RS-485",
+            "Modbus RTU",
+            "Modbus TCP",
+            "TCP/IP",
+            "SNMP"
         });
         interfaceCombo->setStyleSheet(
             "QComboBox { padding: 4px; border: 1px solid #B0B0B0; border-radius: 3px; }"

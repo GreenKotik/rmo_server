@@ -9,6 +9,7 @@
 #include "temonitorv6driver.h"
 #include "modulatordriver.h"
 #include "devswdriver.h"
+#include "meteostationdriver.h"
 
 // ============================================================================
 // ✅ ФАБРИКА ДРАЙВЕРОВ УСТРОЙСТВ
@@ -37,6 +38,9 @@ public:
             case ID_MOD_SW_DEV:
                 return std::make_unique<DevSwDriver>(deviceId, parent);
 
+            case ID_METEO_TEPLOLUXE_2000:
+                return std::make_unique<MeteostationDriver>(deviceId, parent);
+
             default:
                 qWarning() << "[DriverFactory] Драйвер для deviceId" << deviceId << "ещё не реализован.";
                 return nullptr;
@@ -62,6 +66,7 @@ public:
         if (IS_CONTROL_POWER(deviceId)) return "Контрольно-силовое оборудование";
         if (IS_MNEMOSCHEMA(deviceId)) return "Мнемосхема";
         if (IS_MODULATOR(deviceId)) return "Модулятор";
+        if (IS_METEOSTATION(deviceId)) return "Метеостанция";
 
         return "Неизвестное устройство";
     }

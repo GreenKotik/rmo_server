@@ -28,7 +28,7 @@
 class PollScheduler;  // ✅ Forward declaration вместо #include
 class DataViewDialog;  // ✅ Forward declaration
 
-enum class DocType { Antenna, Transmitter, Modulator, Energo };
+enum class DocType { Antenna, Transmitter, Modulator, Energo, Meteostation };
 
 // ✅ СТРУКТУРА ДЛЯ ХРАНЕНИЯ ПАРАМЕТРОВ ПОДКЛЮЧЕНИЯ ОБОРУДОВАНИЯ
 struct EquipmentConnection {
